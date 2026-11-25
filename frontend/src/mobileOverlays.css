@@ -1,0 +1,166 @@
+/* Shared mobile panel geometry also applies to lazily loaded dialogs. */
+@media (max-width: 720px), (max-width: 960px) and (hover: none) and (pointer: coarse) {
+  :root {
+    --panel-edge: max(16px, env(safe-area-inset-left), env(safe-area-inset-right));
+    --panel-top: max(16px, env(safe-area-inset-top));
+    --panel-bottom: max(16px, env(safe-area-inset-bottom));
+    --panel-height: min(600px, calc(var(--visual-viewport-height, 100dvh) - var(--panel-top) - var(--panel-bottom)));
+    --panel-padding: clamp(12px, 4vw, 18px);
+  }
+
+  :is(dialog.settings-dialog, dialog.selection-dialog, dialog.deferred-dialog) {
+    position: fixed;
+    inset: calc(var(--visual-viewport-top) + var(--panel-top)) 0 auto;
+    width: min(560px, calc(100% - 2 * var(--panel-edge)));
+    max-width: none;
+    max-height: var(--panel-height);
+    margin: 0 auto;
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    background: var(--surface);
+    box-shadow: 0 20px 64px rgba(28, 42, 31, .18);
+  }
+  dialog.settings-dialog {
+    height: auto;
+    padding: 0;
+    overflow: hidden;
+  }
+  :is(dialog.settings-dialog, dialog.selection-dialog)::backdrop {
+    background: rgba(24, 38, 30, .35);
+    backdrop-filter: blur(4px);
+  }
+
+  :is(.settings-dialog .settings-header, .search-dialog .search-dialog-header) {
+    flex: none;
+    min-height: 52px;
+    gap: 8px;
+    padding: 4px var(--panel-padding);
+    background: var(--surface);
+  }
+  :is(.settings-header h2, .search-dialog-title) { font-size: 16px; font-weight: 600; }
+  :is(.settings-dialog .settings-header, .search-dialog .search-dialog-header) > button {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    background: var(--accent-soft);
+  }
+  :is(.settings-dialog .settings-content, .search-dialog .search-dialog-content, .upload-dialog .upload-content) {
+    flex: 1;
+    min-height: 0;
+    padding: 12px var(--panel-padding);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: auto;
+  }
+  /* Settings tabs stay steady; short search and upload panels fit their content. */
+  dialog.settings-dialog:not(.search-dialog):not(.upload-dialog) { height: min(580px, var(--panel-height)); }
+  .settings-dialog .settings-layout { flex-direction: column; }
+  .settings-dialog .settings-nav {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    flex: none;
+    gap: 4px;
+    padding: 4px 8px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .settings-dialog .settings-nav button {
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 6px 2px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .settings-dialog .settings-nav button svg { display: block; }
+  .settings-dialog .settings-description { font-size: 12px; line-height: 1.5; }
+  .settings-dialog .settings-field + .settings-field { margin-top: 10px; }
+  .settings-dialog .settings-field > label { font-size: 13px; }
+  .settings-dialog .settings-field input { min-height: 44px; font-size: 16px; }
+  .settings-dialog .category-settings-row { grid-template-columns: minmax(64px, .7fr) minmax(0, 1.3fr) 40px; }
+  .settings-dialog .category-settings-row .settings-field { min-width: 0; margin: 0; }
+  .settings-dialog .category-settings-row > .icon-button { width: 40px; height: 44px; }
+  .settings-dialog :is(.login-submit, .settings-secondary) { min-height: 44px; }
+  .settings-dialog .settings-save-bar { bottom: -12px; }
+  .settings-dialog .settings-save-bar .login-submit { margin: 0; }
+
+  .search-dialog .search-input-row { top: -12px; bottom: auto; padding-block: 0 8px; }
+  .search-dialog .gallery-search-input { min-height: 44px; padding-inline: 10px; }
+  .search-dialog .gallery-search-input input { height: 42px; }
+  .search-dialog .clear-search { flex-basis: 44px; height: 44px; }
+  .search-dialog .search-dialog-header { gap: 4px; padding-inline: 12px 8px; }
+  .search-dialog .gallery-filter-content { margin-bottom: 10px; }
+  .search-dialog .gallery-filter-options { flex-wrap: wrap; gap: 4px; overflow: visible; }
+  .search-dialog .gallery-filter-options button {
+    flex: 0 1 auto;
+    min-height: 36px;
+    padding: 6px 7px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+  .search-dialog .gallery-filter-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.6fr); gap: 4px; }
+  .search-dialog .gallery-filter-fields label { gap: 0; font-size: 12px; }
+  .search-dialog .gallery-filter-fields .gallery-filter-sort { grid-column: auto; }
+  .search-dialog .gallery-filter-fields select { height: 40px; padding: 0 2px; border-radius: 8px; font-size: 13px; }
+  .search-dialog .search-history { margin-top: 12px; }
+  .search-dialog .search-history-heading h3 { font-size: 13px; }
+  .search-dialog .search-history-heading button { min-height: 32px; padding-inline: 6px; }
+  .search-dialog .search-history-items { gap: 4px; max-height: none; overflow: visible; }
+  .search-dialog .search-history-items button { min-height: 34px; padding: 6px 8px; font-size: 12px; border-radius: 8px; }
+
+  :is(.search-dialog, .upload-dialog) .search-dialog-footer {
+    flex: none;
+    gap: 8px;
+    padding: 8px var(--panel-padding);
+    background: var(--surface);
+  }
+  .search-dialog .search-dialog-footer { display: flex; gap: 8px; }
+  .search-dialog .search-dialog-footer > .gallery-filter-reset { padding: 0; font-size: 12px; }
+  .search-dialog .search-submit-actions { display: flex; gap: 6px; }
+  .search-dialog .search-dialog-footer button { min-height: 44px; font-size: 13px; }
+  .search-dialog .search-submit-actions button { min-height: 44px; padding: 8px; border-radius: 9px; }
+  .upload-dialog .upload-destination { gap: 6px; margin-bottom: 12px; }
+  .upload-dialog .upload-destination select { height: 44px; font-size: 16px; }
+  .upload-dialog .upload-dropzone { min-height: 128px; padding: 16px 12px; justify-content: center; }
+  .upload-dialog .upload-list .icon-button { flex: 0 0 44px; width: 44px; height: 44px; }
+  .upload-dialog .search-dialog-footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .upload-dialog .dialog-primary { min-height: 44px; padding-inline: 12px; }
+
+  dialog.selection-dialog { padding: var(--panel-padding); }
+  .selection-dialog header button { flex: 0 0 44px; width: 44px; height: 44px; }
+  .selection-dialog footer { gap: 8px; margin-top: 12px; }
+  .selection-dialog footer button { flex: 1; min-height: 44px; font-size: 13px; }
+  .selection-dialog .directory-search input { height: 44px; }
+  .selection-dialog .directory-tree-row { min-height: 44px; }
+  .selection-menu { width: min(280px, calc(100vw - 32px)); padding: 6px; border-radius: 14px; }
+  .selection-menu [role="menuitem"] { min-height: 44px; padding: 8px 10px; gap: 10px; font-size: 13px; }
+
+  .topbar :is(.account-popover, .gallery-menu-panel) {
+    position: fixed;
+    inset: calc(var(--visual-viewport-top) + var(--topbar-height) + 12px) var(--panel-edge) auto auto;
+    width: min(280px, calc(100vw - 2 * var(--panel-edge)));
+    max-height: calc(var(--visual-viewport-height, 100dvh) - var(--topbar-height) - 12px - var(--panel-bottom));
+    padding: 6px;
+    border-radius: 14px;
+  }
+  .topbar :is(.account-menu button, .gallery-menu-panel [role="menuitem"]) {
+    min-height: 44px;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 380px) {
+  .search-dialog .gallery-filter-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .search-dialog .gallery-filter-fields .gallery-filter-sort { grid-column: 1 / -1; }
+}
+@media (max-width: 380px) {
+  .settings-dialog .settings-nav button svg { display: none; }
+}

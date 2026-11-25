@@ -1,0 +1,12 @@
+services:
+  pixhelf:
+    image: eureka6688/pixhelf:latest
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    volumes:
+      - "./pic:/data/pic"
+      - pixhelf-data:/data/.pixhelf-data
+
+volumes:
+  pixhelf-data:

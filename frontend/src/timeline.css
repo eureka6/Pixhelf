@@ -1,0 +1,257 @@
+:root {
+  --photo-timeline-gutter: calc(24px + env(safe-area-inset-right));
+  --photo-timeline-hit-width: calc(44px + env(safe-area-inset-right));
+  --photo-timeline-axis: calc(12px + env(safe-area-inset-right));
+  --photo-timeline-label-right: calc(8px + env(safe-area-inset-right));
+  --photo-timeline-background: var(--surface);
+  --photo-timeline-label-ink: #626967;
+  --photo-timeline-label-background: rgba(255, 254, 250, .96);
+  --photo-timeline-tick: rgba(74, 82, 78, .24);
+  --photo-timeline-date-font-size: 14px;
+  --photo-timeline-date-line-height: 22px;
+  --photo-timeline-label-font-size: 13px;
+  --photo-timeline-label-line-height: 20px;
+  --photo-timeline-year-height: 22px;
+  --photo-timeline-top: calc(var(--topbar-height) + 52px);
+  --photo-timeline-bottom: max(32px, env(safe-area-inset-bottom));
+}
+html:has(.content[data-timeline-scrollbar="true"]) { scrollbar-width: none; scrollbar-gutter: auto; }
+html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display: none; }
+.content[data-timeline="true"] {
+  padding-left: max(4px, env(safe-area-inset-left));
+  padding-right: var(--photo-timeline-gutter);
+  background: var(--photo-timeline-background);
+}
+.justified-gallery[data-timeline="true"] .image-card { box-shadow: none; }
+.timeline-month-header {
+  position: absolute;
+  padding-inline: 0;
+  display: flex;
+  align-items: center;
+  margin: 0;
+  color: var(--ink);
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 30px;
+}
+.timeline-month-header > time { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.timeline-day-group {
+  display: contents;
+  --date-label-offset: 0px;
+  --date-selector-opacity: 0;
+  --date-selector-events: none;
+}
+.timeline-day-group[data-selectable="true"]:is(
+  [data-selected="true"],
+  :has(.image-card[data-card-active="true"]),
+  :has(.image-card:focus-within),
+  :has(.timeline-day-header:hover),
+  :has(.timeline-day-header:focus-within)
+) { --date-label-offset: 42px; --date-selector-opacity: 1; --date-selector-events: auto; }
+@media (hover: hover) and (pointer: fine) {
+  .timeline-day-group[data-selectable="true"]:has(.image-card:hover) {
+    --date-label-offset: 42px; --date-selector-opacity: 1; --date-selector-events: auto;
+  }
+}
+.timeline-day-header {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  padding-inline: 0;
+  color: var(--ink);
+}
+.timeline-day-header h3 {
+  width: calc(100% - var(--date-label-offset));
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--photo-timeline-date-font-size);
+  font-weight: 500;
+  line-height: var(--photo-timeline-date-line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transform: translateX(var(--date-label-offset));
+  transition: transform 180ms ease, width 180ms ease;
+}
+.timeline-day-header .timeline-day-select {
+  top: 50%;
+  left: 0;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  place-items: center;
+  transform: translateY(-50%);
+  opacity: var(--date-selector-opacity);
+  pointer-events: var(--date-selector-events);
+  touch-action: manipulation;
+}
+.timeline-day-header .timeline-day-select:focus-visible { outline-color: var(--focus-ring); }
+/* Keep a measurable loading boundary without shifting photos when it disappears. */
+.timeline-before { position: relative; height: 1px; margin-bottom: -1px; color: var(--muted); pointer-events: none; }
+.timeline-before > svg { position: absolute; top: 16px; right: 8px; z-index: 1; }
+/* Reserve space for the dotted rail; labels and the touch target overlap the photos. */
+.photo-timeline {
+  position: fixed;
+  z-index: 20;
+  top: calc(var(--visual-viewport-top) + var(--photo-timeline-top));
+  right: 0;
+  height: max(44px, calc(100svh - var(--photo-timeline-top) - var(--photo-timeline-bottom)));
+  width: var(--photo-timeline-hit-width);
+  color: var(--photo-timeline-label-ink);
+  font-family: inherit;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  opacity: 1;
+  transition: opacity 140ms ease;
+}
+.photo-timeline[data-scroll-hidden="true"] { opacity: 0; }
+.photo-timeline[data-scroll-hidden="true"] :is(.photo-timeline-track, .photo-timeline-mark > span, .photo-timeline-date) { pointer-events: none; }
+.photo-timeline[data-visible="true"] {
+  --photo-timeline-tick: rgba(74, 82, 78, .38);
+}
+.photo-timeline-track { position: relative; height: 100%; cursor: ns-resize; touch-action: none; pointer-events: auto; }
+.photo-timeline-track::before { content: ""; position: absolute; inset: -12px 0; }
+/* Keep the mouse extension outside the track's touch-action:none ancestry. */
+.photo-timeline-mouse-target {
+  position: absolute;
+  inset: -12px 0 -12px calc(-1 * var(--photo-timeline-hover-padding));
+  cursor: ns-resize;
+  pointer-events: none;
+  touch-action: auto;
+}
+.photo-timeline[data-mouse-input="true"][data-scroll-hidden="false"] .photo-timeline-mouse-target { pointer-events: auto; }
+.photo-timeline[data-hovered="true"] .photo-timeline-mouse-target {
+  left: calc(-1 * var(--photo-timeline-hover-exit-padding));
+}
+.photo-timeline-track::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: var(--photo-timeline-axis);
+  width: 2px;
+  transform: translateX(50%);
+  background: radial-gradient(circle at 1px 1px, var(--photo-timeline-tick) .8px, transparent 1px) 0 0 / 2px 8px repeat-y;
+  -webkit-mask-image: var(--photo-timeline-axis-mask);
+  mask-image: var(--photo-timeline-axis-mask);
+  pointer-events: none;
+}
+.photo-timeline-track:focus { outline: none; }
+.photo-timeline[data-keyboard-focused="true"][data-previewing="false"] .photo-timeline-track:focus .photo-timeline-current-date,
+.photo-timeline[data-keyboard-focused="true"][data-previewing="true"] .photo-timeline-track:focus .photo-timeline-preview-date {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.photo-timeline-marks,
+.photo-timeline-current { pointer-events: none; }
+.photo-timeline-preview { opacity: 0; transition: opacity 80ms ease-out; pointer-events: none; }
+.photo-timeline[data-visible="true"] .photo-timeline-preview { opacity: 1; }
+.photo-timeline[data-dragging="true"] .photo-timeline-preview { transition: none; }
+.photo-timeline-mark { position: absolute; right: var(--photo-timeline-axis); width: 0; height: 0; pointer-events: none; transition: opacity 80ms ease-out; }
+.photo-timeline-mark[data-covered="true"] { opacity: 0; transition: none; }
+.photo-timeline-mark > span {
+  position: absolute;
+  right: calc(var(--photo-timeline-label-right) - var(--photo-timeline-axis));
+  box-sizing: border-box;
+  height: var(--photo-timeline-year-height);
+  width: 32px;
+  padding: 0;
+  transform: translateY(-50%);
+  color: var(--photo-timeline-label-ink);
+  background: var(--photo-timeline-label-background);
+  border: 0;
+  border-radius: 6px;
+  box-shadow: none;
+  font-family: inherit;
+  font-size: var(--photo-timeline-label-font-size);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: var(--photo-timeline-year-height);
+  text-align: center;
+  white-space: nowrap;
+  transition: color 180ms ease, background-color 180ms ease;
+}
+.photo-timeline[data-scroll-hidden="false"] .photo-timeline-mark[data-covered="false"] > span { pointer-events: auto; }
+@media (hover: hover) and (pointer: fine) {
+  .photo-timeline-mark[data-covered="false"] > span:hover { color: var(--ink); background: #eeefeb; }
+}
+.photo-timeline-current,
+.photo-timeline-preview { position: absolute; z-index: 2; left: 0; right: 0; height: 0; }
+.photo-timeline-preview { z-index: 3; }
+.photo-timeline-current::after,
+.photo-timeline-preview::after {
+  content: "";
+  position: absolute;
+  right: var(--photo-timeline-label-right);
+  bottom: -.5px;
+  width: 64px;
+  height: 1px;
+  border-radius: 1px;
+  background: #8b9690;
+}
+.photo-timeline-date {
+  position: absolute;
+  right: var(--photo-timeline-label-right);
+  bottom: 0;
+  box-sizing: border-box;
+  width: max-content;
+  min-height: 24px;
+  padding: 2px 4px;
+  transform: translateY(1px);
+  color: #414945;
+  background: var(--photo-timeline-label-background);
+  border-radius: 6px;
+  border: 0;
+  box-shadow: 0 2px 8px rgba(28, 36, 32, .1);
+  text-align: center;
+  white-space: nowrap;
+  font-size: var(--photo-timeline-label-font-size);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: var(--photo-timeline-label-line-height);
+  transition: color 180ms ease, background-color 180ms ease;
+}
+.photo-timeline-preview-date {
+  color: #414945;
+  background: #eef1ed;
+  box-shadow: 0 2px 10px rgba(28, 36, 32, .1);
+}
+.photo-timeline[data-scroll-hidden="false"][data-current-covered="false"] .photo-timeline-current-date,
+.photo-timeline[data-scroll-hidden="false"][data-visible="true"][data-preview-grabbable="true"][data-touch-dragging="false"] .photo-timeline-preview-date { pointer-events: auto; }
+.photo-timeline-date::before { content: ""; position: absolute; inset: -9px 0; }
+.photo-timeline[data-touch-dragging="true"] .photo-timeline-preview-date {
+  right: var(--photo-timeline-touch-label-right);
+  border-radius: 6px;
+  pointer-events: none;
+}
+/* Keep the measured label in place while the preview covers it. */
+.photo-timeline[data-current-covered="true"] .photo-timeline-current-date { background: transparent; box-shadow: none; }
+.photo-timeline[data-current-covered="true"] .photo-timeline-current-date > span { visibility: hidden; }
+.photo-timeline[data-current-covered="true"] .photo-timeline-current::after { visibility: hidden; }
+@media (max-width: 720px), (hover: none) and (pointer: coarse) {
+  :root {
+    --photo-timeline-date-font-size: 13px;
+    --photo-timeline-date-line-height: 20px;
+  }
+  .content[data-timeline="true"] { padding-left: max(4px, env(safe-area-inset-left)); }
+  .timeline-month-header, .timeline-day-header { padding-inline: 0; }
+  .timeline-month-header { font-size: 20px; line-height: 28px; }
+  .photo-timeline-mark > span { width: max-content; padding-inline: 4px; }
+  /* Keep a 44px touch target around the compact capsule. */
+  .photo-timeline-date::before { min-height: 44px; }
+}
+/* Browser toolbars do not stretch the rail; selection controls get their own space. */
+:root:has(.gallery-selection-bar) { --photo-timeline-bottom: max(144px, env(safe-area-inset-bottom)); }
+@media (prefers-reduced-motion: reduce) {
+  .photo-timeline,
+  .photo-timeline *,
+  .timeline-day-select, .timeline-day-header h3 { transition: none; }
+}
+
+@media (max-width: 720px) {
+  :root { --photo-timeline-bottom: calc(var(--mobile-navigation-clearance) + 16px); }
+  :root:has(.gallery-selection-bar) { --photo-timeline-bottom: calc(var(--mobile-navigation-clearance) + 136px); }
+}

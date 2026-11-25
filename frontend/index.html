@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#f4f5f4" />
+    <meta
+      name="description"
+      content="Pixhelf - A simple gallery application"
+    />
+    <!--PIXHELF_IMAGE_PRELOAD-->
+    <link rel="icon" type="image/svg+xml" href="/src/assets/pixhelf-mark.svg" />
+    <title>Pixhelf</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script id="pixhelf-auth" type="application/json">__PIXHELF_AUTH__</script>
+    <script id="pixhelf-bootstrap" type="application/json">__PIXHELF_BOOTSTRAP__</script>
+    <script type="module" data-pixhelf-entry src="/src/main.tsx"></script>
+  </body>
+</html>
