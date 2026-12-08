@@ -18,9 +18,6 @@ mkdir -p "$media_root" "$media_cache/sources"
 exec 9>"$media_root/build.lock"
 flock 9
 media_signature=$(sha256sum "$0" | cut -d ' ' -f 1)
-if [ -f "$media_root/built" ] && [ "$(cat "$media_root/built")" = "$media_signature" ]; then
-  test -s "$media_root/ffmpeg" && test -s "$media_root/ffprobe" && exit 0
-fi
 
 download() {
   media_name="$1"
@@ -28,7 +25,8 @@ download() {
   media_sha="$3"
   media_archive="$media_cache/sources/$media_name"
   if ! printf '%s  %s\n' "$media_sha" "$media_archive" | sha256sum --check --status 2>/dev/null; then
-    curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --silent --show-error \
+    sh "$(dirname "$0")/time-command.sh" "Download $media_name" \
+      curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --silent --show-error \
       "$media_url" -o "$media_archive.part"
     printf '%s  %s\n' "$media_sha" "$media_archive.part" | sha256sum --check --status
     mv "$media_archive.part" "$media_archive"
@@ -45,6 +43,14 @@ download zlib-1.3.2.tar.xz \
   d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3
 download dav1d-1.5.3.tar.xz https://downloads.videolan.org/pub/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz \
   732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011
+
+if [ -f "$media_root/built" ] && [ "$(cat "$media_root/built")" = "$media_signature" ] &&
+  [ -s "$media_root/ffmpeg" ] && [ -s "$media_root/ffprobe" ] &&
+  [ -s "$media_root/COPYING.GPLv2" ] && [ -s "$media_root/COPYING.x264" ] &&
+  [ -s "$media_root/LICENSE.zlib" ] && [ -s "$media_root/COPYING.dav1d" ]; then
+  echo "Reusing native media runtime for $media_arch"
+  exit 0
+fi
 
 if [ -n "${PIXHELF_MEDIA_CC:-}" ]; then
   media_cc="$PIXHELF_MEDIA_CC"

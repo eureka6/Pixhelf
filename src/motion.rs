@@ -24,6 +24,13 @@ pub struct MotionSource {
 }
 
 impl MotionSource {
+    pub(crate) fn restore_embedded(path: &Path, offset: u64, length: u64) -> Option<Self> {
+        if offset == 0 {
+            return None;
+        }
+        Self::from_file(path, offset, length)
+    }
+
     pub fn matches_metadata(&self, metadata: &fs::Metadata) -> bool {
         metadata.is_file()
             && metadata.len() == self.size

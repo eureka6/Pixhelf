@@ -14,6 +14,9 @@ use walkdir::WalkDir;
 use crate::motion::{self, MotionSource};
 use crate::video::{self, VideoMetadata};
 
+mod scan_cache;
+pub(crate) use scan_cache::ScanCache;
+
 #[derive(Clone, Debug)]
 pub struct ImageRecord {
     pub(crate) cloud: Option<crate::storage::cloud::CloudSource>,
@@ -232,6 +235,14 @@ impl GalleryIndex {
 }
 
 pub fn scan_gallery(root: &Path, previous: Option<&GalleryIndex>) -> Result<GalleryIndex> {
+    scan(root, previous, &ScanCache::default())
+}
+
+pub(crate) fn scan_with_cache(root: &Path, cache: &ScanCache) -> Result<GalleryIndex> {
+    scan(root, None, cache)
+}
+
+fn scan(root: &Path, previous: Option<&GalleryIndex>, cache: &ScanCache) -> Result<GalleryIndex> {
     let previous_by_path: HashMap<&str, &Arc<ImageRecord>> = previous
         .into_iter()
         .flat_map(|index| index.images.iter())
@@ -280,35 +291,15 @@ pub fn scan_gallery(root: &Path, previous: Option<&GalleryIndex>) -> Result<Gall
         photo_paths.push(entry.into_path());
     }
 
-    let scan_batch = |paths: &[PathBuf]| -> Result<Vec<_>> {
-        paths
-            .iter()
-            .filter_map(|path| scan_photo(root, path, &previous_by_path).transpose())
-            .collect()
-    };
     let worker_count = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
-    let mut images = if previous.is_none() && worker_count > 1 && photo_paths.len() >= 64 {
-        // Join in directory traversal order so photos that compare equal retain
-        // their order. Pair motion companions after all photo metadata is read.
-        let chunk_size = photo_paths.len().div_ceil(worker_count);
-        std::thread::scope(|scope| -> Result<Vec<_>> {
-            let workers = photo_paths
-                .chunks(chunk_size)
-                .map(|paths| scope.spawn(move || scan_batch(paths)))
-                .collect::<Vec<_>>();
-            let mut images = Vec::with_capacity(photo_paths.len());
-            for worker in workers {
-                images.extend(
-                    worker
-                        .join()
-                        .map_err(|_| anyhow!("photo scan worker stopped"))??,
-                );
-            }
-            Ok(images)
-        })?
+    let photo_workers = if previous.is_none() && photo_paths.len() >= 64 {
+        worker_count
     } else {
-        scan_batch(&photo_paths)?
+        1
     };
+    let mut images = scan_paths(&photo_paths, photo_workers, |path| {
+        scan_media(root, path, &previous_by_path, cache, false)
+    })?;
 
     for image in &mut images {
         if image
@@ -339,67 +330,15 @@ pub fn scan_gallery(root: &Path, previous: Option<&GalleryIndex>) -> Result<Gall
         }
     }
 
-    for path in video_paths {
-        // A same-directory, same-name motion companion belongs to its photo,
-        // including while the photo is incomplete or another clip is preferred.
-        if motion::is_video_path(&path)
-            && motion::pairing_key(&path).is_some_and(|key| photo_keys.contains(&key))
-        {
-            continue;
-        }
-        let relative = path.strip_prefix(root)?;
-        let Some(relative_path) = path_to_url(relative) else {
-            continue;
-        };
-        let existing = previous_by_path.get(relative_path.as_str()).copied();
-        let result = (|| -> Result<Arc<ImageRecord>> {
-            let metadata = fs::metadata(&path)?;
-            let fingerprint = FileFingerprint::from_metadata(&metadata);
-            if let Some(existing) = existing
-                && existing.video.is_some()
-                && existing.matches_metadata(&metadata)
-            {
-                return Ok(Arc::clone(existing));
-            }
-            let (width, height, video) = video::probe(&path)?;
-            let record = ImageRecord {
-                cloud: None,
-                taken_at_ms: None,
-                id: image_id(&relative_path, fingerprint.size, fingerprint.modified_ns),
-                path: path.clone(),
-                name: path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(&relative_path)
-                    .to_owned(),
-                album: relative
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .and_then(path_to_url)
-                    .unwrap_or_default(),
-                search_key: relative_path.to_lowercase(),
-                relative_path,
-                width,
-                height,
-                size: fingerprint.size,
-                modified_ms: fingerprint.modified_ms,
-                modified_ns: fingerprint.modified_ns,
-                motion: None,
-                video: Some(video),
-            };
-            record.ensure_source_is_current()?;
-            Ok(Arc::new(record))
-        })();
-        match result {
-            Ok(record) => images.push(record),
-            Err(error) => {
-                warn!(path = %path.display(), error = %format!("{error:#}"), "无法读取视频信息");
-                if let Some(existing) = existing {
-                    images.push(Arc::clone(existing));
-                }
-            }
-        }
-    }
+    // A motion companion belongs to its photo, even while that photo is incomplete.
+    video_paths.retain(|path| {
+        !motion::is_video_path(path)
+            || !motion::pairing_key(path).is_some_and(|key| photo_keys.contains(&key))
+    });
+    let video_workers = if previous.is_none() { worker_count } else { 1 };
+    images.extend(scan_paths(&video_paths, video_workers, |path| {
+        scan_media(root, path, &previous_by_path, cache, true)
+    })?);
 
     // Cloud records point to persistent previews outside the local media tree.
     // Preserve them when local uploads and file operations trigger a rescan.
@@ -420,10 +359,73 @@ pub fn scan_gallery(root: &Path, previous: Option<&GalleryIndex>) -> Result<Gall
     Ok(index)
 }
 
-fn scan_photo(
+fn scan_paths(
+    paths: &[PathBuf],
+    workers: usize,
+    scan: impl Fn(&Path) -> Result<Option<Arc<ImageRecord>>> + Sync,
+) -> Result<Vec<Arc<ImageRecord>>> {
+    let batch = |paths: &[PathBuf]| -> Result<Vec<_>> {
+        paths
+            .iter()
+            .filter_map(|path| scan(path).transpose())
+            .collect()
+    };
+    if workers == 1 || paths.len() < 2 {
+        return batch(paths);
+    }
+    // Keep traversal order for records that compare equal when sorted.
+    std::thread::scope(|scope| {
+        let workers = paths
+            .chunks(paths.len().div_ceil(workers))
+            .map(|paths| scope.spawn(|| batch(paths)))
+            .collect::<Vec<_>>();
+        let mut records = Vec::with_capacity(paths.len());
+        for worker in workers {
+            records.extend(
+                worker
+                    .join()
+                    .map_err(|_| anyhow!("media scan worker stopped"))??,
+            );
+        }
+        Ok(records)
+    })
+}
+
+struct MediaMetadata {
+    width: u32,
+    height: u32,
+    taken_at_ms: Option<i64>,
+    motion: Option<MotionSource>,
+    video: Option<VideoMetadata>,
+}
+
+fn read_media(path: &Path, is_video: bool) -> Result<MediaMetadata> {
+    if is_video {
+        let (width, height, video) = video::probe(path)?;
+        return Ok(MediaMetadata {
+            width,
+            height,
+            taken_at_ms: None,
+            motion: None,
+            video: Some(video),
+        });
+    }
+    let (width, height, taken_at_ms) = probe_image(path)?;
+    Ok(MediaMetadata {
+        width,
+        height,
+        taken_at_ms,
+        motion: motion::embedded_video(path),
+        video: None,
+    })
+}
+
+fn scan_media(
     root: &Path,
     path: &Path,
     previous_by_path: &HashMap<&str, &Arc<ImageRecord>>,
+    cache: &ScanCache,
+    is_video: bool,
 ) -> Result<Option<Arc<ImageRecord>>> {
     let relative = path
         .strip_prefix(root)
@@ -432,28 +434,34 @@ fn scan_photo(
         warn!(path = %path.display(), "已跳过路径不是 UTF-8 编码的图片");
         return Ok(None);
     };
-    let existing = previous_by_path.get(relative_path.as_str()).copied();
+    let existing = previous_by_path
+        .get(relative_path.as_str())
+        .copied()
+        .filter(|record| record.video.is_some() == is_video);
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
-            warn!(path = %path.display(), %error, "无法读取图片文件信息");
+            warn!(path = %path.display(), %error, "无法读取媒体文件信息");
             return Ok(existing.cloned());
         }
     };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
     let fingerprint = FileFingerprint::from_metadata(&metadata);
-    if let Some(existing) = existing
-        && existing.size == fingerprint.size
-        && existing.modified_ns == fingerprint.modified_ns
-    {
+    if let Some(existing) = existing.filter(|record| record.matches_metadata(&metadata)) {
         return Ok(Some(Arc::clone(existing)));
     }
 
-    let (width, height, taken_at_ms) = match probe_image(path) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            warn!(path = %path.display(), %error, "无法读取图片尺寸");
-            return Ok(existing.cloned());
-        }
+    let media = match cache.restore(&relative_path, path, fingerprint, is_video) {
+        Some(media) => media,
+        None => match read_media(path, is_video) {
+            Ok(media) => media,
+            Err(error) => {
+                warn!(path = %path.display(), error = %format!("{error:#}"), "无法读取媒体信息");
+                return Ok(existing.cloned());
+            }
+        },
     };
     let album = relative
         .parent()
@@ -467,9 +475,7 @@ fn scan_photo(
         .to_owned();
     let id = image_id(&relative_path, fingerprint.size, fingerprint.modified_ns);
     let search_key = relative_path.to_lowercase();
-    let motion = motion::embedded_video(path);
-
-    Ok(Some(Arc::new(ImageRecord {
+    let record = ImageRecord {
         cloud: None,
         id,
         path: path.to_owned(),
@@ -477,15 +483,20 @@ fn scan_photo(
         search_key,
         name,
         album,
-        width,
-        height,
+        width: media.width,
+        height: media.height,
         size: fingerprint.size,
         modified_ms: fingerprint.modified_ms,
-        taken_at_ms,
+        taken_at_ms: media.taken_at_ms,
         modified_ns: fingerprint.modified_ns,
-        motion,
-        video: None,
-    })))
+        motion: media.motion,
+        video: media.video,
+    };
+    if is_video && let Err(error) = record.ensure_source_is_current() {
+        warn!(path = %path.display(), error = %format!("{error:#}"), "无法读取视频信息");
+        return Ok(existing.cloned());
+    }
+    Ok(Some(Arc::new(record)))
 }
 
 fn index_revision(images: &[Arc<ImageRecord>], albums: &[Album]) -> String {
@@ -744,6 +755,56 @@ mod tests {
                 .images
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn startup_cache_reuses_video_stream_and_ignores_removed_or_changed_media() {
+        let gallery = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let still = gallery.path().join("still.png");
+        let movie = gallery.path().join("movie.mp4");
+        image::RgbImage::new(20, 10).save(&still).unwrap();
+        fs::write(
+            &movie,
+            include_bytes!("../frontend/scripts/fixtures/live-photo.mp4"),
+        )
+        .unwrap();
+
+        let mut index = scan_gallery(gallery.path(), None).unwrap();
+        let movie_record = index
+            .images
+            .iter_mut()
+            .find(|image| image.path == movie)
+            .unwrap();
+        // A freshly probed fixture has stream 0. Exercise the on-disk value explicitly.
+        Arc::make_mut(movie_record)
+            .video
+            .as_mut()
+            .unwrap()
+            .stream_index = 3;
+        let path = ScanCache::path(data.path(), gallery.path());
+        ScanCache::save(&path, &index).unwrap();
+        let cache = ScanCache::load(&path).unwrap();
+        assert_eq!(cache.len(), 2);
+        let warm = scan_with_cache(gallery.path(), &cache).unwrap();
+        assert_eq!(warm.revision, index.revision);
+        assert_eq!(
+            warm.image_by_path("movie.mp4")
+                .unwrap()
+                .video
+                .as_ref()
+                .unwrap()
+                .stream_index,
+            3
+        );
+
+        fs::remove_file(movie).unwrap();
+        image::RgbImage::new(40, 10).save(&still).unwrap();
+        let updated = scan_with_cache(gallery.path(), &cache).unwrap();
+        assert_eq!(updated.images.len(), 1);
+        assert_eq!(updated.images[0].width, 40);
+        ScanCache::save(&path, &updated).unwrap();
+        assert_eq!(ScanCache::load(&path).unwrap().len(), 1);
     }
 
     #[test]

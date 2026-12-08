@@ -2,8 +2,19 @@ name: Release Linux binaries and Docker image
 
 on:
   push:
+    # Tag runs can restore caches from the default branch.
+    branches:
+      - master
     tags:
       - 'v*'
+    paths:
+      - '.github/workflows/release.yml'
+      - '.cargo/config.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'packaging/build-media-runtime.sh'
+      - 'xtask/Cargo.toml'
   workflow_dispatch:
 
 permissions:
@@ -32,6 +43,11 @@ jobs:
       BINARY_ARCH: ${{ matrix.arch }}
       BINARY_NAME: ${{ matrix.asset }}
       ELF_MACHINE: ${{ matrix.machine }}
+      CARGO_TARGET_DIR: target/release-cache
+      CARGO_ZIGBUILD_VERSION: '0.23.0'
+      ZIG_VERSION: '0.16.0'
+      MESON_VERSION: '1.10.0'
+      NINJA_VERSION: '1.13.0'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -43,7 +59,7 @@ jobs:
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             test "$GITHUB_REF_NAME" = "v$version"
           fi
           node -e 'const m=require("./frontend/package.json"); const l=require("./frontend/package-lock.json"); if ([m.version,l.version,l.packages[""].version].some(v=>v!==process.argv[1])) process.exit(1)' "$version"
@@ -56,19 +72,60 @@ jobs:
           rustup target add "$BINARY_ARCH-unknown-linux-musl" --toolchain "$rust_version"
           python3 -m venv "$RUNNER_TEMP/pixhelf-tools"
           "$RUNNER_TEMP/pixhelf-tools/bin/pip" install --disable-pip-version-check \
-            cargo-zigbuild==0.23.0 ziglang==0.16.0 meson==1.10.0 ninja==1.13.0
+            "cargo-zigbuild==$CARGO_ZIGBUILD_VERSION" "ziglang==$ZIG_VERSION" \
+            "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
           echo "$RUNNER_TEMP/pixhelf-tools/bin" >> "$GITHUB_PATH"
           echo "CARGO_ZIGBUILD_PYTHON_PATH=$RUNNER_TEMP/pixhelf-tools/bin/python" >> "$GITHUB_ENV"
-      - name: Build and verify standalone file
+      - name: Restore native media build
+        id: media-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            target/media/${{ matrix.arch }}/built
+            target/media/${{ matrix.arch }}/ffmpeg
+            target/media/${{ matrix.arch }}/ffprobe
+            target/media/${{ matrix.arch }}/COPYING.*
+            target/media/${{ matrix.arch }}/LICENSE.*
+            target/media/${{ matrix.arch }}/packed-cache
+            target/media/sources
+            target/frontend-cache/packed
+          key: media-linux-${{ matrix.arch }}-zig${{ env.ZIG_VERSION }}-meson${{ env.MESON_VERSION }}-ninja${{ env.NINJA_VERSION }}-${{ hashFiles('packaging/build-media-runtime.sh') }}
+      - name: Build native media runtime
+        run: |
+          export PIXHELF_MEDIA_CC="$CARGO_ZIGBUILD_PYTHON_PATH -m ziglang cc -target $BINARY_ARCH-linux-musl"
+          sh packaging/build-media-runtime.sh "$BINARY_ARCH-unknown-linux-musl" target/media
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target/release-cache
+          cache-bin: false
+          key: musl-${{ matrix.arch }}-zig${{ env.ZIG_VERSION }}-zigbuild${{ env.CARGO_ZIGBUILD_VERSION }}
+          save-if: ${{ (github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+      - name: Build frontend assets
         run: |
           npm --prefix frontend ci --no-audit --no-fund
           npm --prefix frontend run build
-          target="$BINARY_ARCH-unknown-linux-musl"
+      - name: Build Rust release
+        run: |
           export PIXHELF_SKIP_FRONTEND_BUILD=1
           export PIXHELF_MEDIA_CC="$CARGO_ZIGBUILD_PYTHON_PATH -m ziglang cc -target $BINARY_ARCH-linux-musl"
-          sh packaging/build-media-runtime.sh "$target" target/media
-          cargo zigbuild --release --locked --target "$target"
-          binary="target/$target/release/pixhelf"
+          cargo zigbuild --release --locked --target "$BINARY_ARCH-unknown-linux-musl"
+      - name: Save media build and compressed assets
+        if: steps.media-cache.outputs.cache-hit != 'true' && (github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/media/${{ matrix.arch }}/built
+            target/media/${{ matrix.arch }}/ffmpeg
+            target/media/${{ matrix.arch }}/ffprobe
+            target/media/${{ matrix.arch }}/COPYING.*
+            target/media/${{ matrix.arch }}/LICENSE.*
+            target/media/${{ matrix.arch }}/packed-cache
+            target/media/sources
+            target/frontend-cache/packed
+          key: ${{ steps.media-cache.outputs.cache-primary-key }}
+      - name: Pack and verify standalone file
+        run: |
+          binary="$CARGO_TARGET_DIR/$BINARY_ARCH-unknown-linux-musl/release/pixhelf"
           readelf -h "$binary" | grep -F "$ELF_MACHINE"
           sh packaging/pack-release.sh "$binary" "dist/$BINARY_NAME"
           env PATH=/nonexistent "dist/$BINARY_NAME" --help >/dev/null
@@ -88,7 +145,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -110,12 +167,17 @@ jobs:
             found { print }
             END { if (!found) exit 1 }
           ' CHANGELOG.md > release-notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "${GITHUB_REF_NAME#v}" \
+          release_flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "${GITHUB_REF_NAME#v}" "${release_flags[@]}" \
             --notes-file release-notes.md release/pixhelf-amd64-linux \
             release/pixhelf-arm64-linux release/pixhelf-media-sources.tar.xz
 
   publish-image:
     name: Publish scratch image to Docker Hub
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     env:

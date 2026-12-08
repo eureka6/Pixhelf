@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::gallery::ImageRecord;
@@ -18,7 +18,7 @@ use crate::gallery::ImageRecord;
 const INPUT_FORMATS: &str = "mov,matroska,webm,avi,ogg,flv,asf,mpegts,mpeg,mpegvideo,m4v,hevc,h264,mjpeg,jpeg_pipe,mxf,rm,swf,wtv";
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoMetadata {
     pub duration: Option<f64>,
@@ -26,7 +26,6 @@ pub struct VideoMetadata {
     pub audio_codec: Option<String>,
     pub frame_rate: Option<f64>,
     pub container: String,
-    #[serde(skip)]
     pub(crate) stream_index: u64,
 }
 

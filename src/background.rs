@@ -1,11 +1,15 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use tracing::{error, info, warn};
 
 use crate::{
     config::{Config, TextSearchSource},
-    gallery::{GalleryIndex, scan_gallery},
+    gallery::{GalleryIndex, ScanCache, scan_gallery, scan_with_cache},
     text_search::{self, TextSearchIndex},
     thumbs::ThumbnailManager,
     web::AppState,
@@ -16,24 +20,40 @@ const AUTOMATIC_MODEL_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Serve authentication immediately; publish the first gallery only when its
 /// media index and cache entries are ready. Never clean caches against an empty index.
 pub async fn run(state: AppState, config: Config) {
+    let cache_path = ScanCache::path(&state.thumbnails.settings_directory(), &config.gallery_dir);
     loop {
         let root = config.gallery_dir.clone();
         let manager = Arc::clone(&state.thumbnails);
         let storage = Arc::clone(&state.storage);
+        let cache_path = cache_path.clone();
+        let started = Instant::now();
         let scanned = tokio::task::spawn_blocking(move || -> Result<GalleryIndex> {
             manager.cleanup_startup();
             if let Err(error) = crate::storage::cloud::cleanup_startup(&storage) {
                 warn!(%error, "无法清理云存储上次中断的临时原图");
             }
-            let mut index = scan_gallery(&root, None)?;
+            let cache = ScanCache::load(&cache_path).unwrap_or_else(|error| {
+                warn!(%error, "无法读取图库元数据缓存");
+                ScanCache::default()
+            });
+            let scan_started = Instant::now();
+            let mut index = scan_with_cache(&root, &cache)?;
             match crate::storage::cloud::records(&storage) {
                 Ok(records) if !records.is_empty() => index.replace_cloud(records),
                 Ok(_) => {}
                 Err(error) => warn!(%error, "无法加载云存储预览，本地图库继续可用"),
             }
+            let scan_ms = scan_started.elapsed().as_millis();
+            let reconcile_started = Instant::now();
             // Start the background queue in homepage order. Requests can promote
             // their own thumbnails ahead of every queued background job.
             manager.reconcile(&index.timeline_images);
+            info!(
+                scan_ms,
+                cache_entries = cache.len(),
+                reconcile_ms = reconcile_started.elapsed().as_millis(),
+                "图库索引已构建"
+            );
             Ok(index)
         })
         .await
@@ -59,10 +79,10 @@ pub async fn run(state: AppState, config: Config) {
         info!(
             images = index.images.len(),
             albums = index.albums.len(),
+            elapsed_ms = started.elapsed().as_millis(),
             "图库扫描完成"
         );
         *state.index.write().await = Arc::new(index);
-        crate::web::duplicates::warm(&state).await;
         state.thumbnails.start_workers(config.workers);
         state.thumbnails.start_similarity_warmup();
         let manager = Arc::clone(&state.thumbnails);
@@ -75,8 +95,7 @@ pub async fn run(state: AppState, config: Config) {
     if let Some(source) = config.text_search.clone() {
         tokio::spawn(prepare_text_search(Arc::clone(&state.thumbnails), source));
     }
-    state.thumbnails.cleanup_stale().await;
-    rescan_gallery(state, config).await;
+    rescan_gallery(state, config, cache_path).await;
 }
 
 async fn prepare_text_search(thumbnails: Arc<ThumbnailManager>, source: TextSearchSource) {
@@ -122,8 +141,22 @@ async fn prepare_text_search(thumbnails: Arc<ThumbnailManager>, source: TextSear
     }
 }
 
-async fn rescan_gallery(state: AppState, config: Config) {
+async fn rescan_gallery(state: AppState, config: Config, cache_path: PathBuf) {
+    let mut saved_revision = String::new();
     loop {
+        let index = Arc::clone(&*state.index.read().await);
+        if saved_revision != index.revision {
+            saved_revision.clone_from(&index.revision);
+            let path = cache_path.clone();
+            let saved = tokio::task::spawn_blocking(move || ScanCache::save(&path, &index))
+                .await
+                .context("gallery metadata cache task stopped")
+                .and_then(|result| result);
+            if let Err(error) = saved {
+                warn!(%error, "无法保存图库元数据缓存");
+            }
+            state.thumbnails.cleanup_stale().await;
+        }
         crate::web::duplicates::warm(&state).await;
         tokio::time::sleep(config.scan_interval).await;
         let previous = {
@@ -166,8 +199,6 @@ async fn rescan_gallery(state: AppState, config: Config) {
         state.thumbnails.start_similarity_warmup();
         *current = updated;
         drop(current);
-        crate::web::duplicates::warm(&state).await;
-        state.thumbnails.cleanup_stale().await;
         info!(previous = old_count, images = new_count, "图库已更新");
     }
 }
