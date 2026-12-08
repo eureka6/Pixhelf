@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { authentication } from "./auth";
 import { AuthControls } from "./AuthControls";
 import { BookImage, Heart, RefreshCw, Trash2 } from "./icons";
@@ -11,6 +11,7 @@ type SidebarProps = {
   navigation: SidebarNavigation;
   section: GallerySection | null;
   albumCount?: number;
+  taskControl: ReactNode;
   onChoose: (section: GallerySection) => void;
   onSettings: () => void;
 };
@@ -44,10 +45,11 @@ function NavigationLinks({ section, albumCount, onChoose }: Pick<SidebarProps, "
   </nav>;
 }
 
-function SidebarContent({ navigation, onSettings, ...props }: SidebarProps) {
+function SidebarContent({ navigation, onSettings, taskControl, ...props }: SidebarProps) {
   return <>
     <div className="sidebar-heading" aria-hidden="true" />
     <NavigationLinks {...props} />
+    {taskControl}
     <AuthControls visible={navigation.open} onSettings={() => { navigation.closeTransient(); onSettings(); }} />
   </>;
 }
@@ -55,16 +57,20 @@ function SidebarContent({ navigation, onSettings, ...props }: SidebarProps) {
 function MobileSidebar(props: SidebarProps) {
   const { navigation } = props;
   const ref = useRef<HTMLElement>(null);
+  const opened = useRef(false);
   useLayoutEffect(() => {
     const html = document.documentElement.style.overflow, body = document.body.style.overflow;
     document.documentElement.style.overflow = document.body.style.overflow = "hidden";
     return () => {
       document.documentElement.style.overflow = html; document.body.style.overflow = body;
-      if (!document.querySelector('dialog[open]')) document.querySelector<HTMLButtonElement>(".gallery-sidebar-toggle")?.focus({ preventScroll: true });
+      if (opened.current && !document.querySelector('dialog[open]')) {
+        document.querySelector<HTMLButtonElement>(".gallery-sidebar-toggle")?.focus({ preventScroll: true });
+      }
     };
   }, []);
   useLayoutEffect(() => {
     if (!navigation.open) return;
+    opened.current = true;
     const sidebar = ref.current;
     const first = sidebar?.querySelector<HTMLElement>('[aria-current="page"]') ?? sidebar?.querySelector<HTMLElement>(".sidebar-link");
     first?.focus({ preventScroll: true });
@@ -74,7 +80,10 @@ function MobileSidebar(props: SidebarProps) {
       if (event.key !== "Tab") return;
       const items = [...document.querySelectorAll<HTMLElement>('.gallery-sidebar-toggle, .topbar-brand a, #gallery-sidebar a[href], #gallery-sidebar button:not(:disabled)')]
         .filter(item => !item.closest('[inert]') && item.getClientRects().length && getComputedStyle(item).visibility === "visible");
-      const index = items.indexOf(document.activeElement as HTMLElement);
+      const active = document.activeElement;
+      const index = items.indexOf(active as HTMLElement);
+      // An overflowing task list can receive focus from the browser.
+      if (index < 0 && sidebar?.contains(active)) return;
       if (index < 0 || (event.shiftKey ? index === 0 : index === items.length - 1)) {
         event.preventDefault(); items[event.shiftKey ? items.length - 1 : 0]?.focus({ preventScroll: true });
       }
@@ -82,7 +91,8 @@ function MobileSidebar(props: SidebarProps) {
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
   }, [navigation.open, navigation.close]);
-  return <div className="mobile-nav-layer" data-state={navigation.open ? "open" : "closing"} inert={!navigation.open} aria-hidden={!navigation.open}>
+  const state = navigation.open ? "open" : navigation.mobileDragging ? "dragging" : "closing";
+  return <div className="mobile-nav-layer" data-state={state} inert={!navigation.open} aria-hidden={!navigation.open}>
     <button className="mobile-nav-scrim" type="button" tabIndex={-1} aria-label="关闭图库导航" onClick={navigation.close} />
     <aside ref={ref} id="gallery-sidebar" className="sidebar mobile-sidebar" role="dialog" aria-label="图库导航">
       <SidebarContent {...props} />

@@ -434,14 +434,14 @@ pub(crate) fn similarity_score(first: &ImageSignature, second: &ImageSignature) 
     let edges = edge_similarity(first, second);
     let aspect = aspect_similarity(first.aspect_ratio, second.aspect_ratio);
 
-    // Flat graphics and scans have little structural evidence, so dynamically
-    // move their weight to colour instead of letting an all-zero edge map look
-    // like a perfect match.
+    // With visible structure in both images, composition is more informative
+    // than an exact palette match. Keep colour dominant for flat images where
+    // normalized luminance and the perceptual hash carry little information.
     let contrast_reliability = (first.contrast.min(second.contrast) / 0.18).clamp(0.0, 1.0);
     let edge_reliability = (first.edge_energy.min(second.edge_energy) / 0.08).clamp(0.0, 1.0);
-    let colour_weight = 0.32;
+    let colour_weight = 0.32 - 0.19 * contrast_reliability;
     let spatial_weight = 0.22;
-    let structure_weight = 0.20 * contrast_reliability;
+    let structure_weight = 0.39 * contrast_reliability;
     let hash_weight = 0.16 * contrast_reliability;
     let edge_weight = 0.18 * edge_reliability;
     let aspect_weight = 0.04;
@@ -819,6 +819,31 @@ mod tests {
         assert!(
             exposure_score > unrelated_score && crop_score > unrelated_score,
             "exposure={exposure_score}, crop={crop_score}, unrelated={unrelated_score}"
+        );
+    }
+
+    #[test]
+    fn matching_composition_ranks_above_a_matching_palette() {
+        let scene = image::RgbImage::from_fn(96, 96, |x, y| {
+            let tile = (x / 8 + y / 4 + x / 32 * 2 + y / 32) as usize % 4;
+            image::Rgb([[32; 3], [88; 3], [145; 3], [210; 3]][tile])
+        });
+        let toned = image::RgbImage::from_fn(96, 96, |x, y| {
+            let level = u16::from(scene.get_pixel(x, y)[0]);
+            image::Rgb([level as u8, (level * 7 / 10) as u8, (level * 3 / 5) as u8])
+        });
+        let rearranged = image::RgbImage::from_fn(96, 96, |x, y| {
+            let shifted_x = x / 32 * 32 + (x + 8) % 32;
+            *scene.get_pixel(shifted_x, y)
+        });
+        let signature = |image| signature_from_pixels(&DynamicImage::ImageRgb8(image), 1.0);
+        let source = signature(scene);
+        let same_composition = similarity_score(&source, &signature(toned));
+        let same_palette = similarity_score(&source, &signature(rearranged));
+
+        assert!(
+            same_composition >= MIN_SIMILARITY_SCORE && same_composition > same_palette,
+            "same composition={same_composition}, same palette={same_palette}"
         );
     }
 }

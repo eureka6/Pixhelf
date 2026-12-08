@@ -40,7 +40,8 @@ download ffmpeg-8.1.3.tar.xz https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz \
 download x264.tar.gz \
   https://codeload.github.com/mirror/x264/tar.gz/31e19f92f00c7003fa115047ce50978bc98c3a0d \
   d053c9d86988d6bc78237ca5205865c5ddf99c98ef4cd9927eec8f6d388f6dd9
-download zlib-1.3.2.tar.xz https://zlib.net/zlib-1.3.2.tar.xz \
+download zlib-1.3.2.tar.xz \
+  https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz \
   d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3
 download dav1d-1.5.3.tar.xz https://downloads.videolan.org/pub/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz \
   732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011

@@ -324,11 +324,7 @@ impl ThumbnailManager {
         });
     }
 
-    pub async fn prepare_initial(&self, ids: &[String]) {
-        for id in ids {
-            self.promote(id);
-        }
-
+    pub async fn wait_for_initial_batch(&self, ids: &[String]) {
         let mut failures = 0usize;
         for id in ids {
             if let Err(error) = self.wait_for(id).await {
@@ -807,6 +803,34 @@ mod tests {
         let generated = image::open(output).unwrap();
         assert_eq!(generated.dimensions(), (720, 360));
         assert!(temp.path().join("thumbnail.sim2").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_requested_thumbnail_overtakes_the_initial_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let gallery = temp.path().join("gallery");
+        fs::create_dir(&gallery).unwrap();
+        for name in ["batch.png", "requested.png"] {
+            image::RgbImage::new(4, 3).save(gallery.join(name)).unwrap();
+        }
+        let index = scan_gallery(&gallery, None).unwrap();
+        let manager = ThumbnailManager::new(temp.path().join("cache")).unwrap();
+        manager.reconcile(&index.images);
+        let batch_ids = [index.images[0].id.clone()];
+        let requested_id = index.images[1].id.as_str();
+
+        // Poll both waiters before starting any workers so their order is observable.
+        let mut batch = std::pin::pin!(manager.wait_for_initial_batch(&batch_ids));
+        let mut request = std::pin::pin!(manager.ensure_ready(requested_id));
+        std::future::poll_fn(|context| {
+            assert!(batch.as_mut().poll(context).is_pending());
+            assert!(request.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        assert_eq!(manager.queue.pop().await, requested_id);
+        assert_eq!(manager.queue.pop().await, batch_ids[0]);
     }
 
     #[test]

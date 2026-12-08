@@ -1,9 +1,11 @@
 import { authentication, requireLogin } from "../auth";
 
-export function uploadImage(file: File, destination: string, progress: (percent: number) => void): Promise<string> {
+export function uploadImage(file: File, destination: string, progress: (percent: number) => void, subdirectory = ""): Promise<string> {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
-    request.open("POST", `/api/management/upload?${new URLSearchParams({ name: file.name, destination })}`);
+    const params = new URLSearchParams({ name: file.name, destination });
+    if (subdirectory) params.set("subdirectory", subdirectory);
+    request.open("POST", `/api/management/upload?${params}`);
     request.timeout = 300_000;
     request.setRequestHeader("Content-Type", "application/octet-stream");
     request.setRequestHeader("X-Pixhelf-Origin", location.origin);

@@ -1572,21 +1572,6 @@
   }
 }
 
-.deferred-message {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: 40px 20px;
-}
-
-.deferred-dialog {
-  border: 0;
-  border-radius: 16px;
-  max-width: min(420px, calc(100vw - 32px));
-  padding: 20px;
-}
-
 /* Warm gallery surfaces and restrained editorial typography. */
 .brand-name { font-family: Georgia, "Times New Roman", serif; font-size: 23px; font-weight: 600; letter-spacing: -.8px; }
 .topbar-actions { gap: 8px; }

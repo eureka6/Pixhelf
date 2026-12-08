@@ -42,6 +42,9 @@ html:has(.settings-dialog[open]) { overflow: hidden; }
 .cloud-settings-error, .cloud-settings-notice { margin: 12px 0 0; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .cloud-settings-error { color: #a44338; }
 .cloud-settings-notice { color: #28745a; }
+.cloud-connection-test { display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.cloud-connection-test p { flex: 1 1 10rem; min-width: 0; margin: 0; }
+.cloud-connection-test p:empty { flex-basis: 0; }
 .settings-field > label { display: block; margin-bottom: 4px; color: #405247; font-size: 12px; font-weight: 550; }
 .settings-password-field { position: relative; }
 .settings-password-field input { display: block; width: 100%; min-width: 0; height: 44px; padding: 0 62px 0 12px; color: var(--ink); background: #f8faf7; border: 1px solid #d8e1d8; border-radius: 8px; font-size: 16px; }

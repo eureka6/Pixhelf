@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { TimelineDay } from "./types";
 import { timelineDateLabel, timelineMonthLabel } from "./galleryTimeline";
 import { useTimelinePosition } from "./timelinePosition";
+import { createTimelineScale } from "./timelineScale";
 import { useTimelineScrollVisibility } from "./useTimelineScrollVisibility";
 
 const clamp = (value: number, max: number) => Math.max(0, Math.min(max, value));
@@ -14,11 +15,13 @@ const HOVER_ENTER_DELAY = 20;
 const HOVER_HIDE_DELAY = 40;
 const PREVIEW_FADE_DURATION = 80;
 const LABEL_SEEK_STRIP = 8;
-const TOUCH_LABEL_GAP = 48;
+const TOUCH_LABEL_INSET = 8;
+const TOUCH_DRAG_THRESHOLD = 5;
+const MINOR_TICK_SPACING = 16;
 const withinHoverTrack = (bounds: DOMRect, x: number, y: number, near: boolean) =>
   x >= bounds.left - HOVER_ENTER_PADDING - (near ? HOVER_EXIT_PADDING : 0) && x <= bounds.right
   && y >= bounds.top - TRACK_END_PADDING && y <= bounds.bottom + TRACK_END_PADDING;
-type TimelinePreview = { index: number; position: number };
+type TimelinePreview = { index: number; position: number; touchY?: number };
 
 export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
   days: TimelineDay[]; activeDate: string; pending: boolean; onNavigate: (day: TimelineDay, offset?: number) => void;
@@ -37,7 +40,6 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
   focusedRef.current = focused;
   const [nearby, setNearby] = useState(false);
   const [fading, setFading] = useState(false);
-  const [previewGrabbable, setPreviewGrabbable] = useState(false);
   const [navigationPreview, setNavigationPreview] = useState(false);
   const navigationPreviewRef = useRef(false);
   navigationPreviewRef.current = navigationPreview;
@@ -46,7 +48,7 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
   const hoverOffset = useRef(0);
   const dragBounds = useRef<DOMRect | null>(null);
   const pointerY = useRef(0);
-  const touchPointerX = useRef<number | null>(null);
+  const touchStartY = useRef<number | null>(null);
   const timer = useRef(0);
   const queuedNavigation = useRef<TimelinePreview | null>(null);
   const previewReset = useRef(0);
@@ -63,6 +65,7 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
   navigate.current = onNavigate;
   const viewport = useTimelinePosition();
   const byDate = useMemo(() => new Map(days.map((day, index) => [day.date, index])), [days]);
+  const { positionAtOffset, positionAtDate, offsetAtPosition, indexAtOffset } = useMemo(() => createTimelineScale(days), [days]);
   const activeIndex = byDate.get(viewport?.date ?? activeDate) ?? byDate.get(activeDate) ?? 0;
   const shownIndex = clamp(preview?.index ?? activeIndex, Math.max(0, days.length - 1));
   const lastDay = days[days.length - 1];
@@ -74,34 +77,32 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
       setFocused(false);
       dismissHover.current();
       setNavigationPreview(false);
-      setPreviewGrabbable(false);
       clearPreview();
     },
   });
   const extent = Math.max(1, count - 1);
-  const position = (index: number) => (days[index]?.offset ?? 0) / extent * 100;
-  // Percentage round trips must not put an exact year/day anchor one photo early.
-  const offsetAtPosition = (value: number) => Math.floor(clamp(value / 100, 1) * extent + 1e-7);
-  const scrollPosition = viewport && byDate.has(viewport.date) ? clamp(viewport.offset / extent, 1) * 100 : position(activeIndex);
+  const position = (index: number) => positionAtOffset(days[index]?.offset ?? 0);
+  const scrollPosition = viewport && byDate.has(viewport.date) ? positionAtOffset(viewport.offset) : position(activeIndex);
   const previewPosition = preview?.position ?? scrollPosition;
   const visible = nearby || focused || dragging || (pending && navigationPreview && preview !== null);
   const previewVisible = (visible || fading) && preview !== null;
   const currentCovered = previewVisible && (dragging || Math.abs(previewPosition - scrollPosition) * height / 100 < labelHeight + 8);
+  const touchPreview = preview?.touchY !== undefined;
+  const touchDragging = dragging && touchPreview;
+  const markCoverDistance = (yearHeight + labelHeight) / 2;
+  const overlapsMark = (markTop: number, datePosition: number) => Math.abs(markTop - datePosition) * height / 100 < markCoverDistance;
   const positionTouchPreview = () => {
     const element = track.current;
     const label = previewLabel.current;
-    const x = touchPointerX.current;
-    if (!element || !label || x === null) return;
+    const touchY = previewRef.current?.touchY;
+    if (!element || !label || touchY === undefined) return;
     const viewport = window.visualViewport;
-    const leftEdge = (viewport?.offsetLeft ?? 0) + 8;
-    const rightEdge = (viewport?.offsetLeft ?? 0) + (viewport?.width ?? window.innerWidth) - 8;
-    const width = label.getBoundingClientRect().width;
-    // Move only the readout: navigation and its rail marker keep the exact
-    // pointer/grab position. Switch sides when the finger approaches the left.
-    const left = x - TOUCH_LABEL_GAP - width >= leftEdge
-      ? Math.min(x - TOUCH_LABEL_GAP - width, rightEdge - width)
-      : Math.max(leftEdge, Math.min(x + TOUCH_LABEL_GAP, rightEdge - width));
-    element.style.setProperty("--photo-timeline-touch-label-right", `${element.getBoundingClientRect().right - left - width}px`);
+    const { height } = label.getBoundingClientRect();
+    const firstCenter = (viewport?.offsetTop ?? 0) + TOUCH_LABEL_INSET + height / 2;
+    const lastCenter = (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight) - TOUCH_LABEL_INSET - height / 2;
+    const center = Math.max(firstCenter, Math.min(lastCenter, touchY));
+    // Keep the readout level with the finger when the rail resizes.
+    element.style.setProperty("--photo-timeline-touch-label-top", `${center}px`);
   };
   const clearPreview = () => { hoverOffset.current = 0; setFading(false); setPreview(null); };
   const endDrag = () => {
@@ -109,7 +110,7 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
     pointer.current = null;
     dragBounds.current = null;
     dragOffset.current = 0;
-    touchPointerX.current = null;
+    touchStartY.current = null;
     clearTimeout(timer.current);
     timer.current = 0;
     queuedNavigation.current = null;
@@ -117,9 +118,7 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
     setDragging(false);
     if (id !== null && track.current?.hasPointerCapture(id)) track.current.releasePointerCapture(id);
   };
-  useLayoutEffect(() => {
-    if (dragging) positionTouchPreview();
-  }, [dragging, preview, height]);
+  useLayoutEffect(positionTouchPreview, [preview]);
   useLayoutEffect(() => {
     if (pending || !previewReleased.current || pointer.current !== null) return;
     if (!previewReset.current) {
@@ -315,20 +314,40 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
 
   const markHeight = Math.min(height, settledHeight);
   const marks = useMemo(() => {
-    const result: { index: number; label: string }[] = [];
-    let lastYear = "", lastLabel = -Infinity;
+    const result: { index: number; label: string; top: number }[] = [];
+    const lastDated = days.at(-1)?.date === "unknown" ? days.at(-2) : days.at(-1);
+    const showMonths = lastDated?.date.slice(0, 4) === days[0]?.date.slice(0, 4);
+    const periodOf = (date: string | undefined) => date?.slice(0, showMonths ? 7 : 4);
+    let lastLabel = -Infinity;
     for (let index = 0; index < days.length; index++) {
-      const date = days[index].date;
-      const year = date.slice(0, 4);
-      if (year === lastYear) continue;
-      lastYear = year;
-      const y = days[index].offset / extent * markHeight;
+      const { date, offset } = days[index];
+      const period = periodOf(date);
+      if (period === periodOf(days[index + 1]?.date)) continue;
+      // Align the label to the start of the period and select its oldest photo.
+      const boundary = `${period}${showMonths ? "-01" : "-01-01"}`;
+      const top = positionAtDate(boundary) ?? positionAtOffset(offset);
+      const y = top * markHeight / 100;
       if (y - lastLabel < yearHeight + 12) continue;
       lastLabel = y;
-      result.push({ index, label: date === "unknown" ? "未知" : year });
+      const label = date === "unknown" ? "未知" : showMonths ? `${Number(date.slice(5, 7))}月` : period;
+      result.push({ index, label: label ?? date, top });
     }
     return result;
-  }, [days, markHeight, extent, yearHeight]);
+  }, [days, markHeight, positionAtDate, positionAtOffset, yearHeight]);
+  const minorTicks = useMemo(() => {
+    const boundaries = [0, ...marks.map(mark => mark.top), 100];
+    const ticks = [0];
+    for (let index = 1; index < boundaries.length; index++) {
+      const start = boundaries[index - 1];
+      const span = boundaries[index] - start;
+      const divisions = Math.floor(span * markHeight / 100 / MINOR_TICK_SPACING);
+      for (let division = 1; division < divisions; division++) {
+        ticks.push(start + span * division / divisions);
+      }
+    }
+    ticks.push(100);
+    return ticks;
+  }, [marks, markHeight]);
 
   const commit = (index: number, position?: number) => {
     clearTimeout(timer.current);
@@ -354,17 +373,18 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
       if (pointer.current !== null && next) commit(next.index, next.position);
     }, 100);
   };
-  const atPointer = (clientY: number, rect = dragBounds.current ?? track.current!.getBoundingClientRect()) => {
+  const atPointer = (
+    event: Pick<PointerEvent, "clientY" | "pointerType">,
+    rect = dragBounds.current ?? track.current!.getBoundingClientRect(),
+    anchor?: TimelinePreview,
+  ): TimelinePreview => {
     const offsetY = pointer.current === null ? hoverOffset.current : dragOffset.current;
-    const ratio = clamp((clientY - rect.top - offsetY) / Math.max(1, rect.height), 1);
-    const offset = offsetAtPosition(ratio * 100);
-    let low = 0, high = days.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (days[middle].offset <= offset) low = middle + 1;
-      else high = middle;
-    }
-    return { index: Math.max(0, low - 1), position: ratio * 100 };
+    const position = anchor?.position ?? clamp((event.clientY - rect.top - offsetY) / Math.max(1, rect.height), 1) * 100;
+    return {
+      index: anchor?.index ?? indexAtOffset(offsetAtPosition(position)),
+      position,
+      touchY: event.pointerType === "mouse" ? undefined : event.clientY,
+    };
   };
   const overCurrentLabel = (x: number, y: number, padding = 0) => !currentCovered && currentLabel.current
     && containsPoint(currentLabel.current.getBoundingClientRect(), x, y, padding);
@@ -372,9 +392,9 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
     const bounds = track.current?.getBoundingClientRect();
     return Boolean(bounds && (withinHoverTrack(bounds, x, y, near) || overCurrentLabel(x, y, 6)));
   };
-  const yearMarkAt = (target: EventTarget | null) => {
+  const dateMarkAt = (target: EventTarget | null) => {
     if (!(target instanceof Element)) return null;
-    const mark = target.closest<HTMLElement>('.photo-timeline-mark[data-year="true"][data-covered="false"]');
+    const mark = target.closest<HTMLElement>(".photo-timeline-mark");
     return mark?.parentElement?.parentElement === track.current ? mark : null;
   };
   const keepPreview = () => {
@@ -401,110 +421,76 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
     // move its own hit region underneath the pointer.
     const currentBounds = currentLabel.current?.getBoundingClientRect();
     const overCurrent = !currentCovered && currentBounds && containsPoint(currentBounds, event.clientX, event.clientY, 6);
-    const overYear = yearMarkAt(event.target) !== null;
     const overTrack = withinHoverTrack(bounds, event.clientX, event.clientY, near);
     // The current label remains directly grabbable outside the rail, but must
     // not extend the hover region or revive a preview after a sideways exit.
-    if (!overTrack && !overYear) return false;
+    if (!overTrack) return false;
     keepPreview();
     const grabbingCurrent = overCurrent && currentBounds && event.clientX < currentBounds.right - LABEL_SEEK_STRIP;
-    if (!grabbingCurrent && overTrack && event.clientX >= bounds.left - HOVER_ENTER_PADDING) {
-      setPreviewGrabbable(false);
+    if (!grabbingCurrent && event.clientX >= bounds.left - HOVER_ENTER_PADDING) {
       setNavigationPreview(false);
-      setPreview(atPointer(event.clientY, bounds));
+      setPreview(atPointer(event, bounds));
     }
     return true;
   };
   const beginDrag = (event: React.PointerEvent<HTMLDivElement>) => {
     const element = track.current;
     if (!element || !event.isPrimary || event.button !== 0) return;
+    const label = currentLabel.current;
+    const onCurrentLabel = label && event.target instanceof Node && label.contains(event.target);
+    const mouse = event.pointerType === "mouse";
+    if (!mouse && !onCurrentLabel) return;
     event.preventDefault();
-    // Both mouse hit regions share navigation, pointer capture and cleanup.
     endDrag();
     keepPreview();
     scrollVisibility.reveal();
     setNavigationPreview(true);
-    setPreviewGrabbable(event.pointerType !== "mouse");
     element.focus({ preventScroll: true });
     setFocused(false);
     const bounds = element.getBoundingClientRect();
     dragBounds.current = bounds;
-    const yearMark = yearMarkAt(event.target);
-    const yearIndex = yearMark ? Number(yearMark.dataset.index) : null;
-    // Grabbing a label preserves its offset; the rest of the rail seeks
-    // directly to the pointer, including the narrow strip beside labels.
-    const label = event.target instanceof Element ? event.target.closest(".photo-timeline-date") : null;
-    const grabbingLabel = label && (label === currentLabel.current || label === previewLabel.current)
-      && (event.pointerType !== "mouse" || event.clientX < label.getBoundingClientRect().right - LABEL_SEEK_STRIP);
+    const mark = dateMarkAt(event.target);
+    const markIndex = mark ? Number(mark.dataset.index) : null;
+    // Grabbing a label preserves its offset. A mouse can also seek directly
+    // from the rail, including the narrow strip beside the label.
+    const grabbingLabel = onCurrentLabel
+      && (!mouse || event.clientX < label.getBoundingClientRect().right - LABEL_SEEK_STRIP);
     // Derive the grab anchor from its logical position. Rounded DOM pixels can
     // otherwise turn an exact day boundary into the preceding photo on press.
-    const grabbedPosition = label === currentLabel.current ? scrollPosition : previewPosition;
-    const renderedTop = bounds.top + grabbedPosition / 100 * bounds.height;
-    dragOffset.current = yearIndex !== null ? event.clientY - (bounds.top + position(yearIndex) / 100 * bounds.height)
+    const renderedTop = bounds.top + scrollPosition / 100 * bounds.height;
+    dragOffset.current = markIndex !== null ? event.clientY - (bounds.top + position(markIndex) / 100 * bounds.height)
       : grabbingLabel ? event.clientY - renderedTop : 0;
-    hoverOffset.current = event.pointerType === "mouse" ? dragOffset.current : 0;
+    hoverOffset.current = mouse ? dragOffset.current : 0;
     element.setPointerCapture(event.pointerId);
     pointer.current = event.pointerId;
     pointerY.current = event.clientY;
-    touchPointerX.current = event.pointerType === "mouse" ? null : event.clientX;
+    touchStartY.current = mouse ? null : event.clientY;
     lastNavigation.current = "";
     setDragging(true);
-    const point = yearIndex !== null ? { index: yearIndex, position: position(yearIndex) }
-      : grabbingLabel ? { index: label === currentLabel.current ? activeIndex : shownIndex, position: grabbedPosition }
-      : atPointer(event.clientY);
+    const anchor = markIndex !== null ? { index: markIndex, position: position(markIndex) }
+      : grabbingLabel ? { index: activeIndex, position: scrollPosition }
+      : undefined;
+    const point = atPointer(event, bounds, anchor);
     setPreview(point);
-    if (!grabbingLabel) {
-      if (event.pointerType === "mouse") commit(point.index, point.position);
-      else queueNavigation(point);
-    }
+    if (!grabbingLabel) commit(point.index, point.position);
   };
   if (!hasTimeline) return null;
-
-  const positionedMarks = marks.map(mark => {
-    const top = position(mark.index), y = top * height / 100;
-    const distance = y - previewPosition * height / 100;
-    const currentDistance = y - scrollPosition * height / 100;
-    const halfHeight = yearHeight / 2;
-    const covered = (previewVisible && distance > -labelHeight - halfHeight - 8 && distance < halfHeight + 8)
-      || (!currentCovered && currentDistance > -labelHeight - halfHeight - 8 && currentDistance < halfHeight + 8);
-    return { ...mark, top, y, covered };
-  });
-  const yearGaps: [number, number][] = positionedMarks.filter(mark => !mark.covered)
-    .map(mark => [mark.y - yearHeight / 2 - 2, mark.y + yearHeight / 2 + 2]);
-  const gaps = [...yearGaps];
-  // Cut the axis around translucent labels instead of painting a line behind them.
-  for (const value of [!currentCovered ? scrollPosition : null, previewVisible ? previewPosition : null]) {
-    if (value === null) continue;
-    const y = value * height / 100;
-    gaps.push([y - labelHeight - 1, y + 3]);
-  }
-  const mergedGaps: [number, number][] = [];
-  for (const [from, to] of gaps.sort((a, b) => a[0] - b[0])) {
-    const start = clamp(from, height), end = clamp(to, height);
-    if (end <= start) continue;
-    const previous = mergedGaps[mergedGaps.length - 1];
-    if (previous && start <= previous[1]) previous[1] = Math.max(previous[1], end);
-    else mergedGaps.push([start, end]);
-  }
-  const axisMask = `linear-gradient(to bottom, #000 0px, ${mergedGaps.flatMap(([start, end]) =>
-    [`#000 ${start}px`, `transparent ${start}px`, `transparent ${end}px`, `#000 ${end}px`]).concat(`#000 ${height}px`).join(", ")})`;
 
   return <aside className="photo-timeline" aria-label="照片时间轴"
     style={{ "--photo-timeline-hover-padding": `${HOVER_ENTER_PADDING}px`,
       "--photo-timeline-hover-exit-padding": `${HOVER_ENTER_PADDING + HOVER_EXIT_PADDING}px` }}
     data-visible={visible} data-scroll-hidden={scrollVisibility.hidden}
     data-hovered={nearby}
-    data-touch-dragging={dragging && touchPointerX.current !== null}
-    data-preview-grabbable={previewGrabbable}
+    data-touch-preview={touchPreview}
+    data-touch-dragging={touchDragging}
     data-keyboard-focused={focused} data-current-covered={currentCovered}
     data-interacting={preview !== null || focused || dragging} data-dragging={dragging} data-previewing={preview !== null}>
-    <span id="photo-timeline-help" className="sr-only">方向键逐日浏览，仅一天时逐张移动。Page Up 和 Page Down 按月跳转，Home 回到最新，End 前往最早。</span>
+    <span id="photo-timeline-help" className="sr-only">拖动当前年月可按日期跳转。方向键逐日浏览，仅一天时逐张移动。Page Up 和 Page Down 按月跳转，Home 回到最新，End 前往最早。</span>
     <div className="photo-timeline-mouse-target" aria-hidden="true" onPointerDown={event => {
       if (event.pointerType === "mouse") beginDrag(event);
       else dismissHover.current();
     }} />
     <div ref={track} className="photo-timeline-track" role="slider" tabIndex={0}
-      style={{ "--photo-timeline-axis-mask": axisMask }}
       aria-label="按日期浏览照片" aria-orientation="vertical" aria-valuemin={0} aria-valuemax={extent}
       aria-valuenow={offsetAtPosition(scrollPosition)} aria-valuetext={timelineDateLabel(days[activeIndex].date, true)}
       aria-controls="photo-timeline-gallery"
@@ -525,19 +511,25 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
           releasePreview();
           return;
         }
-        pointerY.current = event.clientY;
-        if (touchPointerX.current !== null) {
-          touchPointerX.current = event.clientX;
-          positionTouchPreview();
+        if (touchStartY.current !== null) {
+          if (Math.abs(event.clientY - touchStartY.current) < TOUCH_DRAG_THRESHOLD) return;
+          touchStartY.current = null;
         }
+        pointerY.current = event.clientY;
         // Paint the handle from this input event; only gallery navigation is throttled.
-        const point = atPointer(event.clientY);
+        const point = atPointer(event);
         setPreview(point);
         queueNavigation(point);
       }}
       onPointerUp={event => {
         if (pointer.current !== event.pointerId) return;
-        const point = atPointer(event.clientY);
+        if (touchStartY.current !== null) {
+          endDrag();
+          keepPreview();
+          clearPreview();
+          return;
+        }
+        const point = atPointer(event);
         endDrag();
         commit(point.index, point.position);
         const bounds = event.currentTarget.getBoundingClientRect();
@@ -579,7 +571,6 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
         keepPreview();
         scrollVisibility.reveal();
         setNavigationPreview(true);
-        setPreviewGrabbable(false);
         hoverOffset.current = 0;
         setFocused(true);
         index = clamp(index, days.length - 1);
@@ -589,8 +580,15 @@ export function PhotoTimeline({ days, activeDate, pending, onNavigate }: {
         commit(index, nextPosition);
       }}>
       <div className="photo-timeline-marks" aria-hidden="true">
-        {positionedMarks.map(mark => <span key={mark.index} className="photo-timeline-mark" data-year="true" data-index={mark.index}
-          data-covered={mark.covered} style={{ top: `${mark.top}%` }}><span>{mark.label}</span></span>)}
+        <div className="photo-timeline-minor-ticks">
+          {minorTicks.map(top => <span key={top} style={{ top: `${top}%` }} />)}
+        </div>
+        {marks.map(mark => {
+          const covered = (!currentCovered && overlapsMark(mark.top, scrollPosition))
+            || (previewVisible && !touchPreview && overlapsMark(mark.top, previewPosition));
+          return <span key={mark.index} className="photo-timeline-mark" data-index={mark.index}
+            data-date-covered={covered} style={{ top: `${mark.top}%` }}><span>{mark.label}</span></span>;
+        })}
       </div>
       <span className="photo-timeline-current" aria-hidden="true" style={{ top: `${scrollPosition}%` }}>
         <span ref={currentLabel} className="photo-timeline-date photo-timeline-current-date"><span>{timelineMonthLabel(days[activeIndex].date)}</span></span>

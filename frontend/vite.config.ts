@@ -30,7 +30,7 @@ async function libmediaAsset(name: string, path: URL) {
 export default defineConfig(({ mode }) => ({
   base: "./",
   server: {
-    host: process.platform === "win32" ? "127.0.0.1" : "0.0.0.0",
+    host: "0.0.0.0",
     allowedHosts: true,
     port: 5173,
     strictPort: true,

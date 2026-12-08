@@ -28,7 +28,8 @@ use tracing::error;
 
 const DIVERSIFIED_SIMILARITY_RESULTS: usize = 120;
 const REDUNDANCY_PENALTY_START: f32 = 0.86;
-const MAX_REDUNDANCY_PENALTY: f32 = 0.08;
+// Diversity can break near ties, while a clear relevance lead keeps its place.
+const MAX_REDUNDANCY_PENALTY: f32 = 0.025;
 const SIMILARITY_RANKING_CACHE_LIMIT: usize = 8;
 
 pub(super) const MAX_SEARCH_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
@@ -387,6 +388,7 @@ fn diversify_similarity_results(ranked: &mut Vec<RankedSimilarity>) {
                 |(_, (left, left_redundancy)), (_, (right, right_redundancy))| {
                     diversity_rank(left.score, *left_redundancy)
                         .total_cmp(&diversity_rank(right.score, *right_redundancy))
+                        .then_with(|| left.score.total_cmp(&right.score))
                         .then_with(|| right.record.id.cmp(&left.record.id))
                 },
             )
@@ -431,7 +433,7 @@ fn similar_images_etag(
     query: SimilarImagesRequest,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"pixhelf-similar-images-v5\0");
+    hasher.update(b"pixhelf-similar-images-v6\0");
     hasher.update(source_id.as_bytes());
     hasher.update(&ready.to_le_bytes());
     hasher.update(&failed.to_le_bytes());
@@ -450,9 +452,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn diversity_penalty_can_surface_a_distinct_result() {
+    fn diversity_penalty_breaks_near_ties_without_hiding_closer_matches() {
         assert_eq!(diversity_rank(0.94, REDUNDANCY_PENALTY_START), 0.94);
-        assert!(diversity_rank(0.94, 0.0) > diversity_rank(0.99, 1.0));
-        assert!(diversity_rank(0.99, 0.90) > diversity_rank(0.94, 0.0));
+        assert!(diversity_rank(0.98, 0.0) > diversity_rank(0.99, 1.0));
+        assert!(diversity_rank(0.99, 1.0) > diversity_rank(0.94, 0.0));
     }
 }

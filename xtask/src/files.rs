@@ -66,6 +66,8 @@ pub fn output_directory(root: &Path, path: &Path) -> Result<PathBuf> {
         "docs",
         ".git",
         ".cargo",
+        ".pixhelf-preview",
+        "target/dev/preview",
         "target/frontend-tests",
         "target/xtask",
         "target/frontend-cache",

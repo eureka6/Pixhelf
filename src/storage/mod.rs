@@ -1,6 +1,7 @@
 mod client;
 pub(crate) mod cloud;
 mod config;
+mod webdav;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -13,10 +14,12 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
 use tokio::sync::{Mutex, Semaphore};
 
-use config::{Config, ConfigInput, ConfigView};
+use config::{Config, ConfigInput, ConfigView, Provider};
 
 pub(crate) type StorageResult<T> = Result<T, StorageError>;
 
@@ -81,6 +84,7 @@ pub(crate) struct Storage {
     path: PathBuf,
     api_client: reqwest::Client,
     media_client: reqwest::Client,
+    webdav_media_client: reqwest::Client,
     token: Mutex<Option<client::CachedToken>>,
     updates: Arc<Mutex<()>>,
     requests: Arc<Semaphore>,
@@ -104,6 +108,12 @@ impl Storage {
                 .redirect(reqwest::redirect::Policy::limited(5))
                 .build()
                 .expect("OpenList media client"),
+            webdav_media_client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .read_timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("WebDAV media client"),
             token: Mutex::new(None),
             updates: Arc::new(Mutex::new(())),
             requests: Arc::new(Semaphore::new(8)),
@@ -120,11 +130,7 @@ impl Storage {
 
     async fn configured(&self) -> StorageResult<Config> {
         self.read().await?.ok_or_else(|| {
-            StorageError::new(
-                StatusCode::CONFLICT,
-                "not_configured",
-                "请先连接 OpenList 外部存储",
-            )
+            StorageError::new(StatusCode::CONFLICT, "not_configured", "请先连接外部存储")
         })
     }
 }
@@ -227,6 +233,32 @@ fn first_page() -> u32 {
     1
 }
 
+struct RemoteEntry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+    modified: String,
+    thumbnail: String,
+    etag: Option<String>,
+}
+
+impl RemoteEntry {
+    fn child_path(&self, parent: &str) -> Option<String> {
+        if self.name.is_empty() || self.name.contains(['/', '\\']) {
+            return None;
+        }
+        let path = format!("{}/{}", parent.trim_end_matches('/'), self.name);
+        config::normalize_path(&path)
+            .ok()
+            .filter(|valid| *valid == path)
+    }
+}
+
+struct DirectoryPage {
+    entries: Vec<RemoteEntry>,
+    total: u64,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
@@ -254,50 +286,40 @@ async fn list(
         .map_err(|_| StorageError::upstream("连接已关闭"))?;
     let config = storage.configured().await?;
     let path = config::normalize_path(&query.path)?;
-    let data = storage.api(&config, "fs/list", Some(json!({ "path": config.remote_path(&path)?, "password": config.directory_password, "page": query.page, "per_page": 60, "refresh": false }))).await?;
-    let total = data
-        .get("total")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| StorageError::upstream("OpenList 目录信息无效"))?;
-    let values = data.get("content").and_then(Value::as_array);
-    if values.is_none() && !data.get("content").is_some_and(Value::is_null) {
-        return Err(StorageError::upstream("OpenList 文件列表无效"));
-    }
-    let mut items = Vec::new();
-    for value in values.into_iter().flatten().take(60) {
-        let name = value
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| StorageError::upstream("OpenList 文件名无效"))?;
-        if name.is_empty()
-            || name.contains('/')
-            || name.contains('\\')
-            || name == "."
-            || name == ".."
-            || name.chars().any(char::is_control)
-            || path.len() + name.len() + 1 > 4096
-        {
-            continue;
+    const PAGE_SIZE: u32 = 60;
+    let DirectoryPage { entries, total } = match config.provider {
+        Provider::OpenList => {
+            storage
+                .openlist_page(&config, &path, query.page.into(), PAGE_SIZE.into())
+                .await?
         }
-        let is_dir = value
-            .get("is_dir")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        items.push(Entry {
-            name: name.into(),
-            path: format!("{}/{name}", path.trim_end_matches('/')),
-            is_dir,
-            size: value.get("size").and_then(Value::as_u64).unwrap_or(0),
-            modified: value
-                .get("modified")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .into(),
-            kind: file_kind(name, is_dir),
-        });
-    }
+        Provider::WebDav => {
+            let entries = storage.webdav_directory(&config, &path, true).await?;
+            let total = entries.len() as u64;
+            let entries = entries
+                .into_iter()
+                .skip(((query.page - 1) * PAGE_SIZE) as usize)
+                .take(PAGE_SIZE as usize)
+                .collect();
+            DirectoryPage { entries, total }
+        }
+    };
+    let items: Vec<_> = entries
+        .into_iter()
+        .take(PAGE_SIZE as usize)
+        .filter_map(|entry| {
+            Some(Entry {
+                path: entry.child_path(&path)?,
+                kind: file_kind(&entry.name, entry.is_dir),
+                name: entry.name,
+                is_dir: entry.is_dir,
+                size: entry.size,
+                modified: entry.modified,
+            })
+        })
+        .collect();
     Ok(private_json(
-        json!({ "items": items, "path": path, "total": total, "page": query.page, "nextPage": (u64::from(query.page) * 60 < total).then_some(query.page + 1) }),
+        json!({ "items": items, "path": path, "total": total, "page": query.page, "nextPage": (u64::from(query.page) * u64::from(PAGE_SIZE) < total).then_some(query.page + 1) }),
     ))
 }
 
@@ -335,56 +357,28 @@ impl Storage {
             .acquire_owned()
             .await
             .map_err(|_| StorageError::upstream("连接已关闭"))?;
-        let path = config.remote_path(&query.path)?;
-        let data = storage
-            .api(
-                config,
-                "fs/get",
-                Some(json!({ "path": path, "password": config.directory_password })),
-            )
-            .await?;
-        if data.get("is_dir").and_then(Value::as_bool) != Some(false) {
-            return Err(StorageError::input("请选择要打开的文件"));
-        }
-        let name = data
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| StorageError::upstream("OpenList 文件信息无效"))?;
-        let raw_url = data.get("raw_url").and_then(Value::as_str).unwrap_or("");
-        let thumb = data
-            .get("thumb")
-            .and_then(Value::as_str)
-            .filter(|url| !url.is_empty());
-        let source = if query.thumbnail {
-            thumb.unwrap_or(raw_url)
-        } else {
-            raw_url
-        };
-        let url = reqwest::Url::parse(&config.url)
-            .expect("validated URL")
-            .join(source)
-            .map_err(|_| StorageError::upstream("OpenList 文件地址无效"))?;
-        config::http_url(url.as_str())
-            .map_err(|_| StorageError::upstream("OpenList 文件地址无效"))?;
-        if source.is_empty() {
-            return Err(StorageError::upstream("OpenList 未提供文件地址"));
-        }
-        // File hosts receive no OpenList token, browser cookies, or user-supplied target URL.
-        let mut request = storage.media_client.get(url);
-        for key in [
-            header::RANGE,
-            header::IF_RANGE,
-            header::IF_NONE_MATCH,
-            header::IF_MODIFIED_SINCE,
-        ] {
-            if let Some(value) = headers.get(&key) {
-                request = request.header(key, value);
+        let (name, upstream) = match config.provider {
+            Provider::OpenList => {
+                let object = storage.openlist_file(config, &query.path).await?;
+                let source = if query.thumbnail && !object.thumbnail.is_empty() {
+                    &object.thumbnail
+                } else {
+                    &object.original
+                };
+                let upstream = storage.openlist_media(config, source, headers).await?;
+                (object.name, upstream)
             }
-        }
-        let upstream = request
-            .send()
-            .await
-            .map_err(|_| StorageError::upstream("无法读取外部文件"))?;
+            Provider::WebDav => {
+                let path = config::normalize_path(&query.path)?;
+                let name = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| StorageError::input("请选择要打开的文件"))?;
+                let upstream = storage.webdav_file(config, &path, headers).await?;
+                (name.to_owned(), upstream)
+            }
+        };
         let status = upstream.status();
         if !status.is_success()
             && status != StatusCode::NOT_MODIFIED
@@ -417,9 +411,9 @@ impl Storage {
                         "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/avif"
                     )
                 })
-                .unwrap_or(mime_type(name))
+                .unwrap_or(mime_type(&name))
         } else {
-            mime_type(name)
+            mime_type(&name)
         };
         response_headers.insert(
             header::CONTENT_TYPE,
@@ -456,6 +450,23 @@ impl Storage {
         )
             .into_response())
     }
+}
+
+fn forward_file_headers(
+    mut request: reqwest::RequestBuilder,
+    headers: &HeaderMap,
+) -> reqwest::RequestBuilder {
+    for key in [
+        header::RANGE,
+        header::IF_RANGE,
+        header::IF_NONE_MATCH,
+        header::IF_MODIFIED_SINCE,
+    ] {
+        if let Some(value) = headers.get(&key) {
+            request = request.header(key, value);
+        }
+    }
+    request
 }
 
 fn file_kind(name: &str, directory: bool) -> &'static str {

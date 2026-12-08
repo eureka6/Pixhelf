@@ -7,7 +7,7 @@ import { requestJson } from "./api/request";
 
 export const MANAGEMENT_CHANGED = "pixhelf:management-changed";
 export const MAX_SELECTION = 500;
-export type ManagementAction = "favorite" | "move" | "copy" | "trash" | "restore";
+export type ManagementAction = "favorite" | "move" | "copy" | "trash" | "restore" | "purge";
 export type ManagementOptions = { destination?: string; favorite?: boolean; kind?: "images" | "albums" };
 export type BatchResult = { id: string; ok: boolean; error: string | null };
 

@@ -27,10 +27,13 @@ pub async fn run(state: AppState, config: Config) {
             }
             let mut index = scan_gallery(&root, None)?;
             match crate::storage::cloud::records(&storage) {
-                Ok(records) => index.replace_cloud(records),
+                Ok(records) if !records.is_empty() => index.replace_cloud(records),
+                Ok(_) => {}
                 Err(error) => warn!(%error, "无法加载云存储预览，本地图库继续可用"),
             }
-            manager.reconcile(&index.images);
+            // Start the background queue in homepage order. Requests can promote
+            // their own thumbnails ahead of every queued background job.
+            manager.reconcile(&index.timeline_images);
             Ok(index)
         })
         .await
@@ -45,7 +48,7 @@ pub async fn run(state: AppState, config: Config) {
             }
         };
         let initial_ids = index
-            .images
+            .timeline_images
             .iter()
             .take(config.initial_batch)
             .map(|record| record.id.clone())
@@ -64,7 +67,7 @@ pub async fn run(state: AppState, config: Config) {
         state.thumbnails.start_similarity_warmup();
         let manager = Arc::clone(&state.thumbnails);
         tokio::spawn(async move {
-            manager.prepare_initial(&initial_ids).await;
+            manager.wait_for_initial_batch(&initial_ids).await;
         });
         break;
     }

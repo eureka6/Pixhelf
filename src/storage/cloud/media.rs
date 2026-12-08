@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderValue, header},
+    http::{HeaderMap, HeaderValue, header},
     response::{IntoResponse, Response},
 };
 use image::{
@@ -23,51 +23,12 @@ const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 const PREVIEW_EDGE: u32 = 3840;
 const PREVIEW_QUALITY: u8 = 92;
 
-pub(super) fn source_url(config: &Config, source: &str) -> StorageResult<reqwest::Url> {
-    if source.is_empty() {
-        return Err(StorageError::upstream("OpenList 未提供图片地址"));
-    }
-    let url = reqwest::Url::parse(&config.url)
-        .expect("validated URL")
-        .join(source)
-        .map_err(|_| StorageError::upstream("OpenList 图片地址无效"))?;
-    config::http_url(url.as_str()).map_err(|_| StorageError::upstream("OpenList 图片地址无效"))
-}
-
-pub(super) async fn object(
-    storage: &Storage,
-    config: &Config,
-    path: &str,
-) -> StorageResult<serde_json::Value> {
-    let data = storage
-        .api(
-            config,
-            "fs/get",
-            Some(serde_json::json!({
-                "path": config.remote_path(path)?, "password": config.directory_password,
-            })),
-        )
-        .await?;
-    if data.get("is_dir").and_then(serde_json::Value::as_bool) != Some(false) {
-        return Err(StorageError::upstream("云端图片已不存在，请重新同步预览"));
-    }
-    Ok(data)
-}
-
 async fn download(
     storage: &Storage,
-    config: &Config,
-    source: &str,
+    mut response: reqwest::Response,
     suffix: &str,
     limit: u64,
 ) -> StorageResult<tempfile::NamedTempFile> {
-    let url = source_url(config, source)?;
-    let mut response = storage
-        .media_client
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| StorageError::upstream("无法读取云端图片"))?;
     if !response.status().is_success() || response.content_length().is_some_and(|size| size > limit)
     {
         return Err(StorageError::upstream(
@@ -114,19 +75,23 @@ pub(super) async fn download_original(
     path: &str,
     name: &str,
 ) -> StorageResult<tempfile::NamedTempFile> {
-    let data = object(storage, config, path).await?;
-    let source = data
-        .get("raw_url")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
+    let headers = HeaderMap::new();
+    let response = match config.provider {
+        Provider::OpenList => {
+            let object = storage.openlist_file(config, path).await?;
+            storage
+                .openlist_media(config, &object.original, &headers)
+                .await?
+        }
+        Provider::WebDav => storage.webdav_file(config, path, &headers).await?,
+    };
     let extension = Path::new(name)
         .extension()
         .and_then(|v| v.to_str())
         .unwrap_or("bin");
     download(
         storage,
-        config,
-        source,
+        response,
         &format!(".{extension}"),
         MAX_SOURCE_BYTES,
     )
@@ -189,7 +154,10 @@ pub(super) async fn preview(
     let output = preview_path(&directory(&storage), &entry.id);
     // A failed or expired thumbnail falls back to a freshly resolved original.
     if !thumb.is_empty()
-        && let Ok(source) = download(&storage, &config, &thumb, ".jpg", 32 * 1024 * 1024).await
+        && let Ok(response) = storage
+            .openlist_media(&config, &thumb, &HeaderMap::new())
+            .await
+        && let Ok(source) = download(&storage, response, ".jpg", 32 * 1024 * 1024).await
     {
         let path = output.clone();
         if let Ok(Ok((width, height, date))) =

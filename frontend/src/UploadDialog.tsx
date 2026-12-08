@@ -1,91 +1,89 @@
 import { useRef, useState } from "react";
-import { authentication } from "./auth";
-import { Check, ImageIcon, LoaderCircle, Upload, X } from "./icons";
+import type { UploadQueue } from "./app/useUploadQueue";
+import { Check, ImageIcon, Upload, X } from "./icons";
 import type { Album } from "./types";
 import { useModalDialog } from "./useModalDialog";
 
-import { uploadImage } from "./api/upload";
-
-type UploadItem = { file: File; status: "waiting" | "uploading" | "done" | "error"; progress: number; savedName?: string; error?: string };
-const MAX_BYTES = 50 * 1024 * 1024;
+const FILES_PER_PAGE = 60;
 const ACCEPT = ".jpg,.jpeg,.png,.webp,.gif,.heic,.heif";
 
-
-export function UploadDialog({ albums, initialDestination, onClose, onUploaded }: {
-  albums: Album[]; initialDestination: string; onClose: () => void; onUploaded: () => void;
+export function UploadDialog({ albums, queue, onClose, onFinish }: {
+  albums: Album[]; queue: UploadQueue; onClose: () => void; onFinish: () => void;
 }) {
-  const [items, setItems] = useState<UploadItem[]>([]);
-  const [destination, setDestination] = useState(initialDestination);
-  const [pending, setPending] = useState(false);
+  const { items, error, destination, pending, reading, done, failed } = queue;
   const [dragging, setDragging] = useState(false);
-  const [error, setError] = useState("");
-  const busy = useRef(false);
+  const [page, setPage] = useState(0);
+  const working = pending || reading;
   const input = useRef<HTMLInputElement>(null);
-  const dialog = useModalDialog(onClose, { dismissible: !pending,
+  const content = useRef<HTMLDivElement>(null);
+  const dialog = useModalDialog(onClose, {
     fallbackFocus: () => document.querySelector<HTMLButtonElement>(".gallery-menu-toggle") });
-  const done = items.filter(item => item.status === "done").length;
-  const waiting = items.filter(item => item.status !== "done").length;
-  const add = (files: FileList | File[]) => {
-    if (busy.current) return;
-    const incoming = Array.from(files);
-    if (incoming.some(file => !/\.(jpe?g|png|webp|gif|heic|heif)$/i.test(file.name) || !file.size || file.size > MAX_BYTES)) {
-      setError("请选择有效的 JPG、PNG、WebP、GIF 或 HEIC 图片，每张不超过 50 MB。"); return;
-    }
-    const unique = incoming.filter(file => !items.some(item => item.file.name === file.name && item.file.size === file.size && item.file.lastModified === file.lastModified));
-    if (items.length + unique.length > 100) { setError("每次最多上传 100 张图片。"); return; }
-    setError("");
-    setItems(current => [...current, ...unique.map(file => ({ file, status: "waiting" as const, progress: 0 }))]);
+  const waiting = items.length - done;
+  const pageCount = Math.ceil(items.length / FILES_PER_PAGE);
+  const currentPage = Math.min(page, Math.max(0, pageCount - 1));
+  const pageStart = currentPage * FILES_PER_PAGE;
+  const showPage = (next: number) => {
+    setPage(next);
+    content.current?.scrollTo(0, 0);
   };
-  const upload = async () => {
-    if (busy.current || !waiting || authentication.guest) return;
-    busy.current = true; setPending(true); setError("");
-    const update = (index: number, patch: Partial<UploadItem>) => setItems(current => current.map((item, i) => i === index ? { ...item, ...patch } : item));
-    let uploaded = 0;
-    try {
-      for (let i = 0; i < items.length; i++) {
-        if (items[i].status === "done") continue;
-        update(i, { status: "uploading", progress: 0, error: undefined });
-        try {
-          const path = await uploadImage(items[i].file, destination, progress => update(i, { progress }));
-          update(i, { status: "done", progress: 100, savedName: path.split("/").pop() }); uploaded++;
-        } catch (reason) { update(i, { status: "error", error: reason instanceof Error ? reason.message : "上传失败，请重试" }); }
-      }
-    } finally {
-      busy.current = false; setPending(false);
-      if (uploaded) onUploaded();
-    }
-  };
-  return <dialog {...dialog} className="settings-dialog upload-dialog" aria-labelledby="upload-title" aria-busy={pending}>
+  return <dialog {...dialog} className="settings-dialog upload-dialog" aria-labelledby="upload-title" aria-busy={working}
+    onDragOver={event => {
+      if (!event.dataTransfer.types.includes("Files")) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = working ? "none" : "copy";
+      setDragging(!working);
+    }}
+    onDragLeave={event => {
+      if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setDragging(false);
+    }}
+    onDrop={event => {
+      if (!event.dataTransfer.types.includes("Files")) return;
+      event.preventDefault();
+      setDragging(false);
+      void queue.addDrop(event.dataTransfer);
+    }}>
     <header className="settings-header"><h2 id="upload-title"><Upload size={19} />上传图片</h2>
-      <button type="button" className="icon-button" aria-label="关闭上传" disabled={pending} onClick={onClose} autoFocus><X size={20} /></button></header>
-    <div className="upload-content">
-      <label className="upload-destination">上传到<select value={destination} disabled={pending || done > 0} onChange={event => setDestination(event.currentTarget.value)}>
+      <button type="button" className="icon-button" aria-label="关闭上传" onClick={onClose} autoFocus><X size={20} /></button></header>
+    <div className="upload-content" ref={content}>
+      <label className="upload-destination">上传到<select value={destination} disabled={working || done > 0} onChange={event => queue.setDestination(event.currentTarget.value)}>
         <option value="">图库根目录</option>
-        {initialDestination && !albums.some(album => album.path === initialDestination) && <option value={initialDestination}>{initialDestination}</option>}
+        {destination && !albums.some(album => album.path === destination) && <option value={destination}>{destination}</option>}
         {albums.map(album => <option key={album.path} value={album.path}>{album.path}</option>)}
       </select></label>
-      <input ref={input} type="file" accept={ACCEPT} multiple hidden onChange={event => { if (event.currentTarget.files) add(event.currentTarget.files); event.currentTarget.value = ""; }} />
-      <button type="button" className="upload-dropzone" data-dragging={dragging} disabled={pending} onClick={() => input.current?.click()}
-        onDragOver={event => { event.preventDefault(); if (!pending) setDragging(true); }}
-        onDragLeave={() => setDragging(false)} onDrop={event => { event.preventDefault(); setDragging(false); if (event.dataTransfer) add(event.dataTransfer.files); }}>
-        <Upload size={28} strokeWidth={1.5} /><strong>{items.length ? "继续添加图片" : "选择图片，或拖放到这里"}</strong>
+      <input ref={input} type="file" accept={ACCEPT} multiple hidden disabled={working} onChange={event => {
+        if (event.currentTarget.files) queue.choose(event.currentTarget.files);
+        event.currentTarget.value = "";
+      }} />
+      <button type="button" className="upload-dropzone" data-dragging={dragging} disabled={working} onClick={() => input.current?.click()}>
+        <Upload size={28} strokeWidth={1.5} /><strong>选择图片，或拖入图片和文件夹</strong>
         <small>JPG、PNG、WebP、GIF、HEIC · 每张最大 50 MB</small>
       </button>
       {error && <p className="upload-error" role="alert">{error}</p>}
-      {items.length > 0 && <ul className="upload-list">{items.map((item, index) => <li key={`${item.file.name}-${index}`}>
-        <span className="upload-file-icon"><ImageIcon size={18} /></span>
-        <div className="upload-file-copy"><strong title={item.file.name}>{item.file.name}</strong>
-          <small data-error={item.status === "error"}>{item.status === "error" ? item.error : item.status === "done"
-            ? item.savedName && item.savedName !== item.file.name ? `已上传 · 已保存为 ${item.savedName}` : "已上传" : item.status === "uploading"
-            ? item.progress === 100 ? "正在保存到图库…" : `正在上传 ${item.progress}%` : `${(item.file.size / 1024 / 1024).toFixed(1)} MB · 等待上传`}</small>
-          {item.status === "uploading" && <progress max={100} value={item.progress} aria-label={`${item.file.name} 上传进度`} />}
-        </div>
-        {item.status === "done" ? <Check className="upload-complete" size={18} /> : <button type="button" className="icon-button" disabled={pending} aria-label={`移除 ${item.file.name}`} onClick={() => setItems(current => current.filter((_, i) => i !== index))}><X size={16} /></button>}
-      </li>)}</ul>}
+      {items.length > 0 && <ul className="upload-list">{items.slice(pageStart, pageStart + FILES_PER_PAGE).map((item, pageIndex) => {
+        const index = pageStart + pageIndex;
+        const path = item.folder ? `${item.folder}/${item.file.name}` : item.file.name;
+        return <li key={`${path}-${index}`}>
+          <span className="upload-file-icon"><ImageIcon size={18} /></span>
+          <div className="upload-file-copy"><strong title={path}>{path}</strong>
+            <small data-error={item.status === "error"}>{item.status === "error" ? item.error : item.status === "done"
+              ? item.savedName && item.savedName !== item.file.name ? `已上传 · 已保存为 ${item.savedName}` : "已上传" : item.status === "uploading"
+              ? item.progress === 100 ? "正在保存到图库…" : `正在上传 ${item.progress}%` : `${(item.file.size / 1024 / 1024).toFixed(1)} MB · 等待上传`}</small>
+            {item.status === "uploading" && <progress max={100} value={item.progress} aria-label={`${path} 上传进度`} />}
+          </div>
+          {item.status === "done" ? <Check className="upload-complete" size={18} /> : <button type="button" className="icon-button" disabled={working} aria-label={`移除 ${path}`} onClick={() => queue.remove(index)}><X size={16} /></button>}
+        </li>;
+      })}</ul>}
     </div>
-    <footer className="search-dialog-footer"><p className="upload-status" role="status">{items.length ? done ? `已上传 ${done} / ${items.length} 张` : `已选择 ${items.length} 张图片` : "支持一次选择多张图片"}</p>
-      {done > 0 && !waiting ? <button type="button" className="dialog-primary" onClick={onClose}>完成<Check size={17} /></button>
-        : <button type="button" className="dialog-primary" disabled={pending || !waiting} onClick={() => void upload()}>{pending && <LoaderCircle className="spin" size={16} />}{pending ? "上传中…" : items.some(item => item.status === "error") ? "重试失败项" : "开始上传"}</button>}
+    {pageCount > 1 && <nav className="upload-pages" aria-label="上传列表分页">
+      <button type="button" className="settings-secondary" disabled={currentPage === 0} onClick={() => showPage(currentPage - 1)}>上一页</button>
+      <span>第 {currentPage + 1} / {pageCount} 页</span>
+      <button type="button" className="settings-secondary" disabled={currentPage + 1 === pageCount} onClick={() => showPage(currentPage + 1)}>下一页</button>
+    </nav>}
+    <footer className="search-dialog-footer"><p className="upload-status" role="status">{reading ? "正在读取拖入的内容…" : items.length
+      ? queue.started ? `已上传 ${done} / ${items.length} 张` : `已选择 ${items.length} 张图片` : ""}</p>
+      {pending ? <button type="button" className="dialog-primary" onClick={onClose}>转到后台</button>
+        : done > 0 && !waiting ? <button type="button" className="dialog-primary" disabled={reading} onClick={onFinish}>完成<Check size={17} /></button>
+        : <button type="button" className="dialog-primary" disabled={working || !waiting} onClick={() => void queue.start()}>{failed ? "重试失败项" : "开始上传"}</button>}
     </footer>
   </dialog>;
 }

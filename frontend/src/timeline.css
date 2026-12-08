@@ -1,8 +1,8 @@
 :root {
-  --photo-timeline-gutter: calc(24px + env(safe-area-inset-right));
+  --photo-timeline-gutter: calc(48px + env(safe-area-inset-right));
   --photo-timeline-hit-width: calc(44px + env(safe-area-inset-right));
   --photo-timeline-axis: calc(12px + env(safe-area-inset-right));
-  --photo-timeline-label-right: calc(8px + env(safe-area-inset-right));
+  --photo-timeline-label-right: calc(var(--photo-timeline-axis) + 24px);
   --photo-timeline-background: var(--surface);
   --photo-timeline-label-ink: #626967;
   --photo-timeline-label-background: rgba(255, 254, 250, .96);
@@ -12,6 +12,7 @@
   --photo-timeline-label-font-size: 13px;
   --photo-timeline-label-line-height: 20px;
   --photo-timeline-year-height: 22px;
+  --photo-timeline-viewport-height: 100svh;
   --photo-timeline-top: calc(var(--topbar-height) + 52px);
   --photo-timeline-bottom: max(32px, env(safe-area-inset-bottom));
 }
@@ -91,13 +92,13 @@ html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display:
 /* Keep a measurable loading boundary without shifting photos when it disappears. */
 .timeline-before { position: relative; height: 1px; margin-bottom: -1px; color: var(--muted); pointer-events: none; }
 .timeline-before > svg { position: absolute; top: 16px; right: 8px; z-index: 1; }
-/* Reserve space for the dotted rail; labels and the touch target overlap the photos. */
+/* Keep the calendar scale in its own gutter, with the date readout to its left. */
 .photo-timeline {
   position: fixed;
-  z-index: 20;
+  z-index: 18;
   top: calc(var(--visual-viewport-top) + var(--photo-timeline-top));
   right: 0;
-  height: max(44px, calc(100svh - var(--photo-timeline-top) - var(--photo-timeline-bottom)));
+  height: max(44px, calc(var(--photo-timeline-viewport-height) - var(--photo-timeline-top) - var(--photo-timeline-bottom)));
   width: var(--photo-timeline-hit-width);
   color: var(--photo-timeline-label-ink);
   font-family: inherit;
@@ -112,9 +113,9 @@ html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display:
 .photo-timeline[data-visible="true"] {
   --photo-timeline-tick: rgba(74, 82, 78, .38);
 }
-.photo-timeline-track { position: relative; height: 100%; cursor: ns-resize; touch-action: none; pointer-events: auto; }
+.photo-timeline-track { position: relative; height: 100%; cursor: ns-resize; pointer-events: auto; }
 .photo-timeline-track::before { content: ""; position: absolute; inset: -12px 0; }
-/* Keep the mouse extension outside the track's touch-action:none ancestry. */
+/* The mouse extension sits beside the track's touch handle. */
 .photo-timeline-mouse-target {
   position: absolute;
   inset: -12px 0 -12px calc(-1 * var(--photo-timeline-hover-padding));
@@ -132,11 +133,9 @@ html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display:
   top: 0;
   bottom: 0;
   right: var(--photo-timeline-axis);
-  width: 2px;
+  width: 1px;
   transform: translateX(50%);
-  background: radial-gradient(circle at 1px 1px, var(--photo-timeline-tick) .8px, transparent 1px) 0 0 / 2px 8px repeat-y;
-  -webkit-mask-image: var(--photo-timeline-axis-mask);
-  mask-image: var(--photo-timeline-axis-mask);
+  background: var(--photo-timeline-tick);
   pointer-events: none;
 }
 .photo-timeline-track:focus { outline: none; }
@@ -147,26 +146,35 @@ html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display:
 }
 .photo-timeline-marks,
 .photo-timeline-current { pointer-events: none; }
+.photo-timeline-minor-ticks { display: none; }
+.photo-timeline-minor-ticks > span {
+  position: absolute;
+  right: var(--photo-timeline-axis);
+  width: 3px;
+  height: 1px;
+  background: var(--photo-timeline-tick);
+}
+.photo-timeline-minor-ticks > span:is(:first-child, :last-child) { width: 8px; }
 .photo-timeline-preview { opacity: 0; transition: opacity 80ms ease-out; pointer-events: none; }
 .photo-timeline[data-visible="true"] .photo-timeline-preview { opacity: 1; }
 .photo-timeline[data-dragging="true"] .photo-timeline-preview { transition: none; }
-.photo-timeline-mark { position: absolute; right: var(--photo-timeline-axis); width: 0; height: 0; pointer-events: none; transition: opacity 80ms ease-out; }
-.photo-timeline-mark[data-covered="true"] { opacity: 0; transition: none; }
+.photo-timeline-mark { position: absolute; right: var(--photo-timeline-axis); width: 0; height: 0; pointer-events: none; }
+.photo-timeline-mark::before { content: ""; position: absolute; right: 0; width: 5px; height: 1px; background: var(--photo-timeline-tick); }
 .photo-timeline-mark > span {
   position: absolute;
-  right: calc(var(--photo-timeline-label-right) - var(--photo-timeline-axis));
+  right: 6px;
   box-sizing: border-box;
   height: var(--photo-timeline-year-height);
-  width: 32px;
+  width: 30px;
   padding: 0;
   transform: translateY(-50%);
   color: var(--photo-timeline-label-ink);
-  background: var(--photo-timeline-label-background);
+  background: transparent;
   border: 0;
-  border-radius: 6px;
+  border-radius: 4px;
   box-shadow: none;
   font-family: inherit;
-  font-size: var(--photo-timeline-label-font-size);
+  font-size: 11px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: var(--photo-timeline-year-height);
@@ -174,10 +182,11 @@ html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display:
   white-space: nowrap;
   transition: color 180ms ease, background-color 180ms ease;
 }
-.photo-timeline[data-scroll-hidden="false"] .photo-timeline-mark[data-covered="false"] > span { pointer-events: auto; }
+.photo-timeline[data-scroll-hidden="false"] .photo-timeline-mark > span { pointer-events: auto; }
 @media (hover: hover) and (pointer: fine) {
-  .photo-timeline-mark[data-covered="false"] > span:hover { color: var(--ink); background: #eeefeb; }
+  .photo-timeline-mark > span:hover { color: var(--ink); background: #eeefeb; }
 }
+.photo-timeline-mark[data-date-covered="true"] > span { color: transparent; background: transparent; }
 .photo-timeline-current,
 .photo-timeline-preview { position: absolute; z-index: 2; left: 0; right: 0; height: 0; }
 .photo-timeline-preview { z-index: 3; }
@@ -185,22 +194,26 @@ html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display:
 .photo-timeline-preview::after {
   content: "";
   position: absolute;
-  right: var(--photo-timeline-label-right);
-  bottom: -.5px;
-  width: 64px;
-  height: 1px;
-  border-radius: 1px;
-  background: #8b9690;
+  right: var(--photo-timeline-axis);
+  top: 0;
+  width: 8px;
+  height: 8px;
+  transform: translate(50%, -50%);
+  border: 1px solid var(--surface);
+  border-radius: 50%;
+  background: var(--accent);
 }
+.photo-timeline-preview::after { background: #818f87; }
 .photo-timeline-date {
   position: absolute;
   right: var(--photo-timeline-label-right);
-  bottom: 0;
+  top: 0;
   box-sizing: border-box;
-  width: max-content;
+  /* Reserve room for both digits of the month to keep the label width steady. */
+  width: calc(2em + 6ch + 8px);
   min-height: 24px;
   padding: 2px 4px;
-  transform: translateY(1px);
+  transform: translateY(-50%);
   color: #414945;
   background: var(--photo-timeline-label-background);
   border-radius: 6px;
@@ -219,13 +232,16 @@ html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display:
   background: #eef1ed;
   box-shadow: 0 2px 10px rgba(28, 36, 32, .1);
 }
-.photo-timeline[data-scroll-hidden="false"][data-current-covered="false"] .photo-timeline-current-date,
-.photo-timeline[data-scroll-hidden="false"][data-visible="true"][data-preview-grabbable="true"][data-touch-dragging="false"] .photo-timeline-preview-date { pointer-events: auto; }
+.photo-timeline[data-scroll-hidden="false"][data-current-covered="false"] .photo-timeline-current-date { pointer-events: auto; }
 .photo-timeline-date::before { content: ""; position: absolute; inset: -9px 0; }
-.photo-timeline[data-touch-dragging="true"] .photo-timeline-preview-date {
-  right: var(--photo-timeline-touch-label-right);
-  border-radius: 6px;
-  pointer-events: none;
+.photo-timeline-current-date { touch-action: none; }
+@media (hover: none) and (pointer: coarse) {
+  .photo-timeline:not([data-mouse-input="true"]) :is(.photo-timeline-track, .photo-timeline-mark > span) { pointer-events: none; }
+  .photo-timeline:not([data-mouse-input="true"]) .photo-timeline-current-date::before { right: calc(-1 * var(--photo-timeline-label-right)); }
+}
+.photo-timeline[data-touch-preview="true"] .photo-timeline-preview-date {
+  position: fixed;
+  top: var(--photo-timeline-touch-label-top);
 }
 /* Keep the measured label in place while the preview covers it. */
 .photo-timeline[data-current-covered="true"] .photo-timeline-current-date { background: transparent; box-shadow: none; }
@@ -235,15 +251,17 @@ html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display:
   :root {
     --photo-timeline-date-font-size: 13px;
     --photo-timeline-date-line-height: 20px;
+    --photo-timeline-viewport-height: var(--visual-viewport-height, 100dvh);
+    --photo-timeline-top: calc(var(--topbar-height) + 24px);
   }
   .content[data-timeline="true"] { padding-left: max(4px, env(safe-area-inset-left)); }
   .timeline-month-header, .timeline-day-header { padding-inline: 0; }
   .timeline-month-header { font-size: 20px; line-height: 28px; }
-  .photo-timeline-mark > span { width: max-content; padding-inline: 4px; }
+  .photo-timeline-minor-ticks { display: block; }
   /* Keep a 44px touch target around the compact capsule. */
   .photo-timeline-date::before { min-height: 44px; }
 }
-/* Browser toolbars do not stretch the rail; selection controls get their own space. */
+/* Keep the rail clear of the selection controls. */
 :root:has(.gallery-selection-bar) { --photo-timeline-bottom: max(144px, env(safe-area-inset-bottom)); }
 @media (prefers-reduced-motion: reduce) {
   .photo-timeline,
@@ -252,6 +270,21 @@ html:has(.content[data-timeline-scrollbar="true"])::-webkit-scrollbar { display:
 }
 
 @media (max-width: 720px) {
-  :root { --photo-timeline-bottom: calc(var(--mobile-navigation-clearance) + 16px); }
+  :root {
+    --photo-timeline-gutter: calc(38px + env(safe-area-inset-right));
+    --photo-timeline-hit-width: calc(36px + env(safe-area-inset-right));
+    --photo-timeline-axis: calc(7px + env(safe-area-inset-right));
+    --photo-timeline-label-right: calc(var(--photo-timeline-axis) + 12px);
+    --photo-timeline-date-font-size: 12px;
+    --photo-timeline-date-line-height: 18px;
+    --photo-timeline-label-font-size: 12px;
+    --photo-timeline-label-line-height: 16px;
+    --photo-timeline-year-height: 18px;
+    --photo-timeline-bottom: calc(var(--mobile-navigation-clearance) + 16px);
+  }
+  .timeline-month-header { font-size: 18px; line-height: 24px; }
+  .photo-timeline-mark > span { right: 4px; width: 25px; font-size: 10px; }
+  .photo-timeline-date { min-height: 20px; border-radius: 5px; }
+  .photo-timeline-date::before { inset-block: -12px; }
   :root:has(.gallery-selection-bar) { --photo-timeline-bottom: calc(var(--mobile-navigation-clearance) + 136px); }
 }

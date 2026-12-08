@@ -13,6 +13,8 @@ use super::{StorageError, StorageResult};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Config {
     pub version: u8,
+    #[serde(default)]
+    pub provider: Provider,
     pub name: String,
     pub url: String,
     pub root_path: String,
@@ -24,12 +26,14 @@ pub(super) struct Config {
 
 pub(super) use crate::protocol::{
     StorageAuthMode as AuthMode, StorageConfig as ConfigView, StorageConfigInput as ConfigInput,
+    StorageProvider as Provider,
 };
 
 impl ConfigView {
     pub(super) fn from_config(config: Option<&Config>) -> Self {
         Self {
             configured: config.is_some(),
+            provider: config.map_or(Provider::OpenList, |value| value.provider),
             name: config.map_or("OpenList", |value| &value.name).into(),
             url: config.map_or("", |value| &value.url).into(),
             root_path: config.map_or("/", |value| &value.root_path).into(),
@@ -56,45 +60,70 @@ impl ConfigInput {
         url.set_path(&path);
         let url = url.to_string();
         let root_path = normalize_path(&self.root_path)?;
-        let username = self.username.trim().to_owned();
+        match (self.provider, self.auth_mode) {
+            (Provider::OpenList, AuthMode::Anonymous) => {
+                return Err(StorageError::input("OpenList 需要用户名与密码或认证令牌"));
+            }
+            (Provider::WebDav, AuthMode::Token) => {
+                return Err(StorageError::input("WebDAV 支持用户名与密码或匿名访问"));
+            }
+            _ => {}
+        }
+        let username = match self.auth_mode {
+            AuthMode::Anonymous => String::new(),
+            _ => self.username.trim().to_owned(),
+        };
         if self.auth_mode == AuthMode::Password
             && (username.is_empty()
                 || username.len() > 128
-                || username.chars().any(char::is_control))
+                || username.chars().any(char::is_control)
+                || (self.provider == Provider::WebDav && username.contains(':')))
         {
-            return Err(StorageError::input("请填写有效的 OpenList 用户名"));
+            return Err(StorageError::input("请填写有效的用户名"));
         }
         let previous = previous.filter(|value| {
-            value.url == url && value.auth_mode == self.auth_mode && value.username == username
+            value.provider == self.provider
+                && value.url == url
+                && value.auth_mode == self.auth_mode
+                && value.username == username
         });
         let supplied = Zeroizing::new(self.secret);
         if supplied.len() > 4096 || supplied.chars().any(char::is_control) {
             return Err(StorageError::input("认证信息过长或包含无效字符"));
         }
-        let secret = if supplied.is_empty() {
+        let secret = if self.auth_mode == AuthMode::Anonymous {
+            String::new()
+        } else if supplied.is_empty() {
             previous
                 .map(|value| value.secret.clone())
-                .ok_or_else(|| StorageError::input("请填写 OpenList 密码或认证令牌"))?
-        } else if self.auth_mode == AuthMode::Password {
+                .ok_or_else(|| StorageError::input("请填写连接密码或认证令牌"))?
+        } else if self.auth_mode == AuthMode::Token {
+            supplied.trim().to_owned()
+        } else if self.provider == Provider::OpenList {
             // OpenList's /api/auth/login/hash uses its documented static SHA-256 hash.
             let mut hash = Sha256::new();
             hash.update(supplied.as_bytes());
             hash.update(b"-https://github.com/alist-org/alist");
             format!("{:x}", hash.finalize())
         } else {
-            supplied.trim().to_owned()
+            supplied.to_string()
         };
-        if secret.is_empty() {
+        if self.auth_mode == AuthMode::Token && secret.is_empty() {
             return Err(StorageError::input("认证令牌不能为空"));
         }
-        let directory_password = self.directory_password.unwrap_or_else(|| {
-            previous.map_or(String::new(), |value| value.directory_password.clone())
-        });
+        let directory_password = if self.provider == Provider::OpenList {
+            self.directory_password.unwrap_or_else(|| {
+                previous.map_or(String::new(), |value| value.directory_password.clone())
+            })
+        } else {
+            String::new()
+        };
         if directory_password.len() > 1024 || directory_password.chars().any(char::is_control) {
             return Err(StorageError::input("目录密码长度无效"));
         }
         Ok(Config {
             version: 1,
+            provider: self.provider,
             name,
             url,
             root_path,

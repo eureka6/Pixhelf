@@ -1,6 +1,8 @@
 /pic/
 /.pixhelf-data/
 /.pixhelf-cache/
+/.pixhelf-preview/
+/.pixhelf-preview.lock
 /target/
 /.build-tools/
 /dist/
@@ -23,21 +25,7 @@
 /pixhelf-password.hash
 /SOURCE-MANIFEST.sha256
 
-# Local documentation, development helpers, and test inputs.
+# Local workflows and browser checks.
 /.forgejo/
-/dev/
-/docs/
-/README.md
-/CHANGELOG.md
-/readme.webp
-/实机测试.cmd
-/frontend/.env.example
 /frontend/scripts/test-local.mjs
-/frontend/scripts/fixtures/
-/src/**/tests.rs
-/src/**/tests/
-/src/**/*_tests.rs
-/src/**/test_support.rs
-/src/web/frontend/external/fixture.html
-/xtask/src/**/tests.rs
-/xtask/src/**/tests/
+/docs/alternatives/

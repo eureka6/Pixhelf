@@ -107,16 +107,13 @@ pub(super) fn gallery_path(root: &Path, relative: &str, allow_missing: bool) -> 
     ensure!(!reserved(TRASH), "不能选择回收站目录");
     ensure!(
         !reserved("@openlist"),
-        "云存储目录由 OpenList 管理，请选择本地相册"
+        "外部存储目录由连接的服务管理，请选择本地相册"
     );
     checked_path(root, relative, allow_missing)
 }
 
 pub(super) fn source_files(root: &Path, record: &ImageRecord) -> Result<Vec<(String, PathBuf)>> {
-    ensure!(
-        record.cloud.is_none(),
-        "云存储照片的原图在 OpenList 中，请通过下载获取原图"
-    );
+    ensure!(record.cloud.is_none(), "外部存储照片的原图可通过下载获取");
     let path = gallery_path(root, &record.relative_path, false)?;
     ensure!(path == record.path, "文件不在当前图库中");
     record
@@ -459,4 +456,38 @@ pub(super) fn restore(root: &Path, entry: &TrashEntry) -> Result<()> {
     fs::remove_file(root.join(TRASH).join(&entry.id).join("entry.json"))?;
     fs::remove_dir(root.join(TRASH).join(&entry.id))?;
     Ok(())
+}
+
+pub(super) fn purge(root: &Path, entry: &TrashEntry) -> Result<()> {
+    ensure!(valid_id(&entry.id), "回收站项目无效");
+    let trash = trash_directory(root, false)?.canonicalize()?;
+    let directory = checked_path(root, &format!("{TRASH}/{}", entry.id), false)?.canonicalize()?;
+    ensure!(directory == trash.join(&entry.id), "回收站路径无效");
+
+    // Keep recovery metadata available if removing an album or its files fails partway.
+    for child in fs::read_dir(&directory)? {
+        let child = child?;
+        if child.file_name() == "entry.json" {
+            continue;
+        }
+        let kind = child.file_type()?;
+        ensure!(!kind.is_symlink(), "不能操作符号链接");
+        if kind.is_dir() {
+            let content = child.path().canonicalize()?;
+            ensure!(
+                content.parent() == Some(directory.as_path()),
+                "回收站路径无效"
+            );
+            fs::remove_dir_all(content).context("部分回收站文件未能删除，请重试")?;
+        } else {
+            fs::remove_file(child.path()).context("回收站文件未能删除，请重试")?;
+        }
+    }
+
+    // Retire the remaining metadata as a unit so a cleanup failure leaves no broken entry.
+    let retired = tempfile::Builder::new()
+        .prefix("purged-")
+        .tempdir_in(&trash)?;
+    fs::rename(&directory, retired.path().join("entry"))?;
+    retired.close().context("无法清理回收站记录")
 }

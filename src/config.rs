@@ -402,7 +402,7 @@ Options:\n  \
   --text-search-model VALUE 'true', 'false', Chinese-CLIP directory, or model file (default: true)\n  \
   --text-search-vocab PATH  Optional vocab.txt override (default: beside model)\n  \
   --listen HOST:PORT     Listen address (default: 0.0.0.0:3002)\n  \
-  --initial-batch N      Priority thumbnail batch (default: 60)\n  \
+  --initial-batch N      Initial homepage thumbnail batch (default: 60)\n  \
   --workers N            Background thumbnail workers (default: 2-4, based on CPU)\n  \
   --scan-interval SEC    Gallery rescan interval (default: 10)\n  \
   --hash-password       Generate an Argon2id hash (hidden prompt or stdin)\n  \

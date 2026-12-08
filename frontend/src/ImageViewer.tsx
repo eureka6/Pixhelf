@@ -59,7 +59,10 @@ import {
 const MIN_SCALE = 1;
 const MAX_SCALE = 5;
 const DOUBLE_TAP_SCALE = 2.5;
-const DOUBLE_TAP_DELAY_MS = 180;
+const DOUBLE_TAP_DELAY_MS = 280;
+const DOUBLE_TAP_DISTANCE_PX = 32;
+const DOUBLE_CLICK_DISTANCE_PX = 10;
+const OPEN_TAP_GUARD_MS = 360;
 const VIEWER_SCROLL_EPSILON = 2;
 const WHEEL_HANDOFF_DELAY_MS = 220;
 const DETAILS_TOOLBAR_IDLE_MS = 2200;
@@ -111,6 +114,14 @@ type GestureStart = {
   startedAt: number;
   pointerType: string;
   doubleTap?: boolean;
+  tapBlocked?: boolean;
+};
+
+type PendingTap = {
+  point: PointerPoint;
+  pointerType: string;
+  at: number;
+  timer: number;
 };
 
 type GestureMode = "pan" | "navigate" | "page" | "dismiss" | "pinch";
@@ -289,8 +300,9 @@ function PhotoViewer({
   const gestureAxisRef = useRef<"x" | "y" | null>(null);
   const gestureModeRef = useRef<GestureMode | null>(null);
   const pinchedRef = useRef(false);
-  const lastTapRef = useRef<{ at: number; point: PointerPoint; pointerType: string } | null>(null);
-  const lastTouchAtRef = useRef(0);
+  const pendingTapRef = useRef<PendingTap | null>(null);
+  const dismissTapBlockedUntilRef = useRef(0);
+  const dismissingMenuRef = useRef(false);
   const gestureHandlersRef = useRef<GestureHandlers | null>(null);
   const retryTimerRef = useRef(0);
   const sourceUpgradeTimerRef = useRef(0);
@@ -464,7 +476,17 @@ function PhotoViewer({
     transformFrameRef.current = window.requestAnimationFrame(flushStagedTransform);
   };
 
+  const guardTapDismissal = (duration: number) => {
+    dismissTapBlockedUntilRef.current = Math.max(
+      dismissTapBlockedUntilRef.current,
+      performance.now() + duration,
+    );
+  };
+
   const commitTransform = (next: ViewerTransform) => {
+    if (transformRef.current.scale > MIN_SCALE && next.scale <= MIN_SCALE) {
+      guardTapDismissal(DOUBLE_TAP_DELAY_MS);
+    }
     cancelTransformFrame();
     transformRef.current = next;
     applyTransformToDom(next);
@@ -611,6 +633,12 @@ function PhotoViewer({
       .forEach(control => { delete control.dataset.pressed; });
   };
 
+  const clearPendingTap = () => {
+    const tap = pendingTapRef.current;
+    if (tap) window.clearTimeout(tap.timer);
+    pendingTapRef.current = null;
+  };
+
   const resetGesture = () => {
     const capturedPointers = Array.from(pointersRef.current.keys());
     pointersRef.current.clear();
@@ -620,7 +648,7 @@ function PhotoViewer({
     gestureAxisRef.current = null;
     gestureModeRef.current = null;
     pinchedRef.current = false;
-    lastTapRef.current = null;
+    clearPendingTap();
     setContactActive(false);
     setDragging(false);
     clearControlPresses();
@@ -735,6 +763,10 @@ function PhotoViewer({
       swipeCleanupTimerRef.current = 0;
     }, MOBILE_SWIPE_CLEANUP_MS);
   };
+
+  useLayoutEffect(() => {
+    guardTapDismissal(OPEN_TAP_GUARD_MS);
+  }, []);
 
   // A new render size reuses the current pixels and gesture state.
   useLayoutEffect(() => {
@@ -1019,7 +1051,6 @@ function PhotoViewer({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      lastTapRef.current = null;
       if (event.key === "Tab") {
         const focusable = Array.from(
           dialogRef.current?.querySelectorAll<HTMLElement>(
@@ -1316,7 +1347,6 @@ function PhotoViewer({
 
   const beginContact = (id: number, point: PointerPoint, pointerType: string) => {
     if (pointersRef.current.has(id)) return;
-    if (pointerType !== "mouse") lastTouchAtRef.current = performance.now();
     if (pointerType !== "mouse" && pointersRef.current.size === 0) clearSwipeMotion();
     if (pointersRef.current.size === 0) {
       setContactActive(true);
@@ -1337,17 +1367,21 @@ function PhotoViewer({
     pointersRef.current.set(id, point);
 
     if (pointersRef.current.size === 1) {
-      const lastTap = lastTapRef.current;
+      const previous = pendingTapRef.current;
+      const startedAt = performance.now();
+      const distance = pointerType === "mouse" ? DOUBLE_CLICK_DISTANCE_PX : DOUBLE_TAP_DISTANCE_PX;
+      // Hold the dismissal as soon as a new contact begins, before it turns into a tap or drag.
+      clearPendingTap();
       gestureStartRef.current = {
         point,
         transform: transformRef.current,
         scrollTop: dialogRef.current?.scrollTop ?? 0,
-        startedAt: performance.now(),
+        startedAt,
         pointerType,
-        // Judge the interval at contact, so a slightly longer second press still zooms.
-        doubleTap: pointerType !== "mouse" && lastTap?.pointerType === pointerType
-          && performance.now() - lastTap.at <= DOUBLE_TAP_DELAY_MS
-          && pointDistance(lastTap.point, point) < 32,
+        doubleTap: previous?.pointerType === pointerType
+          && startedAt - previous.at <= DOUBLE_TAP_DELAY_MS
+          && pointDistance(previous.point, point) <= distance,
+        tapBlocked: dismissingMenuRef.current,
       };
       gestureAxisRef.current = null;
       gestureModeRef.current = null;
@@ -1355,7 +1389,6 @@ function PhotoViewer({
       const [first, second] = Array.from(pointersRef.current.values());
       pinchedRef.current = true;
       gestureModeRef.current = "pinch";
-      lastTapRef.current = null;
       if ((dialogRef.current?.scrollTop ?? scrollTopRef.current) <= VIEWER_SCROLL_EPSILON) {
         pinchStartRef.current = {
           distance: Math.max(1, pointDistance(first, second)),
@@ -1408,7 +1441,6 @@ function PhotoViewer({
     const deltaY = point.y - start.point.y;
     if (!gestureAxisRef.current && Math.hypot(deltaX, deltaY) > 7) {
       setDragging(true);
-      lastTapRef.current = null;
       clearControlPresses();
       gestureAxisRef.current = Math.abs(deltaX) >= Math.abs(deltaY) ? "x" : "y";
       gestureModeRef.current = start.transform.scale > MIN_SCALE
@@ -1471,25 +1503,30 @@ function PhotoViewer({
     }
   };
 
-  const handleImageTap = (point: PointerPoint, pointerType: string, doubleTap = false) => {
-    if (pointerType !== "mouse") {
-      const now = performance.now();
-      if (doubleTap) {
-        lastTapRef.current = null;
-        zoomAt(
-          transformRef.current.scale > MIN_SCALE ? MIN_SCALE : DOUBLE_TAP_SCALE,
-          point,
-        );
-        return;
-      }
-      lastTapRef.current = { at: now, point, pointerType };
-    }
-    const media = mediaRef.current;
+  const handleImageTap = (point: PointerPoint, start: GestureStart) => {
+    const viewer = dialogRef.current;
     const target = document.elementFromPoint(point.x, point.y);
-    if (image.motion && media && target && media.contains(target)
-      && !target.closest(".photo-card-controls")) {
-      media.dispatchEvent(new Event(MEDIA_PREVIEW_PLAY_EVENT));
+    if (!viewer || viewer.scrollTop > VIEWER_SCROLL_EPSILON || !target
+      || !gestureSurfaceRef.current?.contains(target)
+      || target.closest(".viewer-nav, .photo-card-controls")) return;
+
+    if (start.doubleTap) {
+      guardTapDismissal(DOUBLE_TAP_DELAY_MS);
+      zoomAt(transformRef.current.scale > MIN_SCALE ? MIN_SCALE : DOUBLE_TAP_SCALE, point);
+      return;
     }
+
+    const media = mediaRef.current;
+    const replayMotion = start.transform.scale <= MIN_SCALE && image.motion && media?.contains(target);
+    const timer = window.setTimeout(() => {
+      if (pendingTapRef.current?.timer !== timer) return;
+      pendingTapRef.current = null;
+      if (!viewer.isConnected || viewer.scrollTop > VIEWER_SCROLL_EPSILON || mediaRef.current !== media) return;
+      if (replayMotion) media?.dispatchEvent(new Event(MEDIA_PREVIEW_PLAY_EVENT));
+      // Classify dismissal at press time, including taps released after the guard expires.
+      else if (start.startedAt >= dismissTapBlockedUntilRef.current) onClose();
+    }, DOUBLE_TAP_DELAY_MS);
+    pendingTapRef.current = { point, pointerType: start.pointerType, at: performance.now(), timer };
   };
 
   const finishContact = (
@@ -1529,6 +1566,7 @@ function PhotoViewer({
     const wasPinched = pinchedRef.current;
     pinchedRef.current = false;
     if (wasPinched) {
+      guardTapDismissal(DOUBLE_TAP_DELAY_MS);
       commitTransform(constrainTransform(transformRef.current));
       gestureGeometryRef.current = null;
       return;
@@ -1541,12 +1579,11 @@ function PhotoViewer({
     const deltaX = point.x - start.point.x;
     const deltaY = point.y - start.point.y;
     const elapsed = Math.max(1, performance.now() - start.startedAt);
-    const isTap = !gestureMode && Math.hypot(deltaX, deltaY) < 10 && elapsed < 500;
-    if (!isTap) lastTapRef.current = null;
+    const isTap = !start.tapBlocked && !gestureMode && Math.hypot(deltaX, deltaY) < 10 && elapsed < 500;
 
     if (start.transform.scale > MIN_SCALE) {
       if (isTap) {
-        handleImageTap(point, start.pointerType, start.doubleTap);
+        handleImageTap(point, start);
         gestureGeometryRef.current = null;
         return;
       }
@@ -1611,7 +1648,7 @@ function PhotoViewer({
 
     commitTransform(DEFAULT_TRANSFORM);
     if (isTap) {
-      handleImageTap(point, start.pointerType, start.doubleTap);
+      handleImageTap(point, start);
     }
     gestureGeometryRef.current = null;
   };
@@ -1649,8 +1686,7 @@ function PhotoViewer({
     }
     const button = target instanceof Element ? target.closest<HTMLElement>(".viewer-nav") : null;
     if (button && pointersRef.current.size === 0) {
-      lastTapRef.current = null;
-      if (pointerType !== "mouse") lastTouchAtRef.current = performance.now();
+      clearPendingTap();
       const direction = button.dataset.navigationDirection === "-1" ? -1 : 1;
       const available = button.getAttribute("aria-disabled") !== "true";
       navigationContactRef.current = {
@@ -1755,6 +1791,17 @@ function PhotoViewer({
 
     const menuContact = (event: Event) => event.target instanceof Element
       && Boolean(event.target.closest(".photo-card-controls"));
+    const handleViewerContact = (event: PointerEvent) => {
+      const viewer = dialogRef.current;
+      if (!viewer || !(event.target instanceof Node) || !viewer.contains(event.target)) return;
+      const onSurface = surface.contains(event.target) && !menuContact(event);
+      // Read the popover before its document listener handles the outside press.
+      dismissingMenuRef.current = onSurface && Boolean(viewer.querySelector(".photo-card-menu:popover-open"));
+      if (!onSurface || dismissingMenuRef.current || event.button !== 0) {
+        clearPendingTap();
+        if (gestureStartRef.current) gestureStartRef.current.tapBlocked = true;
+      }
+    };
     const openImageMenu = () => {
       gestureHandlersRef.current?.cancel();
     };
@@ -1800,6 +1847,7 @@ function PhotoViewer({
     surface.addEventListener("touchmove", handleTouchMove, { passive: false });
     surface.addEventListener("touchend", handleTouchEnd, { passive: false });
     surface.addEventListener("touchcancel", handleTouchCancel, { passive: false });
+    window.addEventListener("pointerdown", handleViewerContact, true);
     window.addEventListener("blur", interruptGesture);
     window.addEventListener("pagehide", interruptGesture);
     window.addEventListener("keydown", interruptGesture);
@@ -1810,11 +1858,13 @@ function PhotoViewer({
       surface.removeEventListener("touchmove", handleTouchMove);
       surface.removeEventListener("touchend", handleTouchEnd);
       surface.removeEventListener("touchcancel", handleTouchCancel);
+      window.removeEventListener("pointerdown", handleViewerContact, true);
       window.removeEventListener("blur", interruptGesture);
       window.removeEventListener("pagehide", interruptGesture);
       window.removeEventListener("keydown", interruptGesture);
       document.removeEventListener("visibilitychange", handleVisibility);
       finishNavigationContact();
+      clearPendingTap();
     };
   }, []);
 
@@ -1830,11 +1880,13 @@ function PhotoViewer({
     const page = syncScrollPage(nextTop) ?? scrollPageRef.current;
     rememberViewerScroll(viewer, page);
     if (nextTop > VIEWER_SCROLL_EPSILON || previousTop > VIEWER_SCROLL_EPSILON) {
+      clearPendingTap();
       wheelZoomBlockedUntilRef.current = performance.now() + WHEEL_HANDOFF_DELAY_MS;
     }
   };
 
   const handleWheel = (event: React.WheelEvent<HTMLDivElement>) => {
+    clearPendingTap();
     const now = performance.now();
     const scrollTop = dialogRef.current?.scrollTop ?? scrollTopRef.current;
     if (scrollTop > VIEWER_SCROLL_EPSILON) {
@@ -1964,16 +2016,6 @@ function PhotoViewer({
           else if (event.target === event.currentTarget) cancelPointer(event);
         }}
         onWheel={handleWheel}
-        onDoubleClick={(event: React.MouseEvent<HTMLDivElement>) => {
-          event.preventDefault();
-          // Surface capture retargets mouse clicks from edge buttons to the surface.
-          if (document.elementFromPoint(event.clientX, event.clientY)?.closest(".viewer-nav")) return;
-          if ((event.nativeEvent as MouseEvent & { sourceCapabilities?: { firesTouchEvents?: boolean } }).sourceCapabilities?.firesTouchEvents) return;
-          zoomAt(
-            transformRef.current.scale > MIN_SCALE ? MIN_SCALE : DOUBLE_TAP_SCALE,
-            { x: event.clientX, y: event.clientY },
-          );
-        }}
       >
         <div ref={surfaceRef} className="viewer-image-frame">
           <div className="viewer-media-center">

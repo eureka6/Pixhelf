@@ -10,6 +10,7 @@ import "./photoCardActions.css";
 import "./selection.css";
 import "./directories.css";
 import "./PhotoInformation.css";
+import "./settings.css";
 import "./search.css";
 import "./imageSearch.css";
 import "./video.css";

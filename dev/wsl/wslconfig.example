@@ -1,0 +1,6 @@
+# Merge into %UserProfile%\.wslconfig on Windows 11 22H2 or newer.
+# Then run wsl --shutdown from PowerShell and reopen Debian.
+[wsl2]
+networkingMode=mirrored
+dnsTunneling=true
+autoProxy=true

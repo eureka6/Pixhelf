@@ -4,6 +4,7 @@ mod media;
 mod sync;
 
 use std::{
+    borrow::Cow,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -15,7 +16,9 @@ use axum::{extract::State, http::HeaderMap, response::Response};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use super::{Config, FileQuery, Storage, StorageError, StorageResult, config, private_json};
+use super::{
+    Config, FileQuery, Provider, Storage, StorageError, StorageResult, config, private_json,
+};
 use crate::{gallery::ImageRecord, web::AppState};
 
 pub(super) use sync::{cancel, start, status};
@@ -38,7 +41,7 @@ impl CloudSource {
     pub(crate) fn album_name(&self) -> String {
         let parent = self.path.rsplit_once('/').map_or("", |(parent, _)| parent);
         if parent.is_empty() {
-            format!("云存储 · {}", self.library_name)
+            format!("外部存储 · {}", self.library_name)
         } else {
             format!(
                 "{} · {}",
@@ -66,6 +69,8 @@ struct CloudEntry {
     path: String,
     size: u64,
     modified: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
     width: u32,
     height: u32,
     taken_at_ms: Option<i64>,
@@ -90,11 +95,21 @@ fn directory(storage: &Storage) -> PathBuf {
 
 fn connection_key(config: &Config) -> String {
     let mut hash = blake3::Hasher::new();
+    // Preserve the key and cached preview IDs used by existing OpenList connections.
+    if config.provider == Provider::WebDav {
+        hash.update(b"webdav\0");
+    }
     for part in [&config.url, &config.root_path, &config.username] {
         hash.update(part.as_bytes());
         hash.update(b"\0");
     }
     hash.finalize().to_hex().to_string()
+}
+
+fn revision<'a>(modified: &'a str, etag: Option<&str>) -> Cow<'a, str> {
+    etag.map_or(Cow::Borrowed(modified), |tag| {
+        Cow::Owned(format!("{modified}\0{tag}"))
+    })
 }
 
 fn entry_id(
@@ -182,7 +197,7 @@ pub(crate) fn records(storage: &Storage) -> StorageResult<Vec<Arc<ImageRecord>>>
                     &key,
                     &entry.path,
                     entry.size,
-                    &entry.modified,
+                    &revision(&entry.modified, entry.etag.as_deref()),
                     entry.preview_version,
                 )
             || entry.width == 0
@@ -200,6 +215,7 @@ pub(crate) fn records(storage: &Storage) -> StorageResult<Vec<Arc<ImageRecord>>>
             .unwrap_or(UNIX_EPOCH)
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
+        // The existing reserved album namespace also holds WebDAV previews.
         let relative_path = format!("@openlist/{}{}", &key[..12], entry.path);
         let album = relative_path.rsplit_once('/').unwrap().0.to_owned();
         let name = entry.path.rsplit('/').next().unwrap().to_owned();

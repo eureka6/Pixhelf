@@ -38,6 +38,7 @@ pub enum BatchAction {
     Copy,
     Trash,
     Restore,
+    Purge,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

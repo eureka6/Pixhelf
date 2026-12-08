@@ -10,7 +10,7 @@ export type TrashItem = {
   size: number;
 };
 
-function isTrashPage(value: unknown): value is { items: TrashItem[] } {
+function isTrashPage(value: unknown): value is { items: TrashItem[]; canPurge?: boolean } {
   if (!value || typeof value !== "object" || !("items" in value) || !Array.isArray(value.items)) return false;
   return value.items.every(item => item && typeof item === "object"
     && typeof item.id === "string" && typeof item.name === "string" && typeof item.originalPath === "string"
@@ -18,6 +18,6 @@ function isTrashPage(value: unknown): value is { items: TrashItem[] } {
     && [item.deletedAt, item.fileCount, item.size].every(value => Number.isSafeInteger(value) && value >= 0));
 }
 
-export async function getTrashItems(signal?: AbortSignal): Promise<TrashItem[]> {
-  return (await requestJson("/api/management/trash", isTrashPage, signal, 30_000)).items;
+export function getTrashItems(signal?: AbortSignal) {
+  return requestJson("/api/management/trash", isTrashPage, signal, 30_000);
 }

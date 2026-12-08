@@ -1731,7 +1731,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pixhelf"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1745,10 +1745,12 @@ dependencies = [
  "futures-core",
  "heic-rs",
  "http-range-header",
+ "httpdate",
  "image",
  "ipnet",
  "kamadak-exif",
  "natord",
+ "percent-encoding",
  "pixhelf-build",
  "quick-xml",
  "reqwest",
@@ -1773,6 +1775,8 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
  "zip 9.0.5",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1875,6 +1879,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]

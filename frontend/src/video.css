@@ -205,10 +205,6 @@
 .video-details-toolbar > button:focus-visible { outline: 2px solid #d6e5e1; outline-offset: 2px; }
 .video-viewer-details .viewer-similar-section { --similar-scroll-margin: 64px; }
 .video-similar-time { color: #a0b1a6; font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
-.background-video-tasks:empty { display: none; }
-.background-video-tasks { display: flex; flex-wrap: wrap; gap: 10px 24px; margin-bottom: 16px; }
-.background-video-task { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 12px; }
-.background-video-task progress { width: 100px; height: 5px; accent-color: #6a997a; }
 
 @media (hover: hover) and (pointer: fine) {
   .video-viewer-stage .video-control:hover:not(:disabled), .video-details-toolbar > button:hover { color: #fff; background: #ffffff12; }

@@ -56,6 +56,27 @@
 .dialog-primary { display: inline-flex; justify-content: center; align-items: center; gap: 10px; min-height: 42px; padding: 10px 20px; border: 1px solid #246a55; border-radius: 9px; background: #286e59; color: #fff; font-size: 13px; font-weight: 550; box-shadow: 0 2px 4px #194b3510; }
 .dialog-primary:hover { background: #215d4b; }
 .dialog-primary:disabled { opacity: .5; cursor: default; }
+.gallery-upload-drop {
+  position: fixed;
+  inset: 0;
+  z-index: 46;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: var(--navigation-scrim);
+  pointer-events: none;
+}
+.gallery-upload-drop > span {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 24px 32px;
+  color: var(--accent);
+  background: var(--surface);
+  border: 1px dashed var(--accent);
+  border-radius: 12px;
+  font-weight: 550;
+}
 .upload-content { min-height: 0; overflow: auto; padding: 16px 20px; overscroll-behavior: contain; }
 .upload-destination { display: grid; gap: 9px; color: #526559; font-size: 13px; margin-bottom: 12px; }
 .upload-destination select { width: 100%; min-width: 0; height: 42px; border: 1px solid #d8e1d8; border-radius: 8px; background: #fafcf9; color: var(--ink); padding: 0 10px; }
@@ -66,6 +87,8 @@
 .upload-dropzone small { color: var(--muted); font-size: 11px; line-height: 1.6; }
 .upload-list { list-style: none; padding: 0; margin: 18px 0 0; }
 .upload-list li { display: flex; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+.upload-pages { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 10px; padding: 8px 20px; color: var(--muted); font-size: 12px; }
+.upload-pages button:disabled { opacity: .5; }
 .upload-file-icon { flex: none; display: grid; place-items: center; width: 36px; height: 40px; border-radius: 7px; background: #f0f5ef; color: #6f8878; }
 .upload-file-copy { flex: 1; min-width: 0; }
 .upload-file-copy strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-size: 12px; font-weight: 500; }

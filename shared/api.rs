@@ -8,7 +8,8 @@ pub use account::{AccountInput, GuestSettings, PasswordInput};
 #[path = "api/storage.rs"]
 mod storage;
 pub use storage::{
-    StorageAuthMode, StorageConfig, StorageConfigInput, StorageConnection, SyncStatus,
+    StorageAuthMode, StorageConfig, StorageConfigInput, StorageConnection, StorageProvider,
+    SyncStatus,
 };
 #[path = "api/management.rs"]
 mod management;

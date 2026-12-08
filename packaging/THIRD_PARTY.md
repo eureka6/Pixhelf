@@ -9,7 +9,7 @@ codec package, shared library or runtime download is required on the host.
 | FFmpeg | 8.1.3 | GPL-2.0-or-later in this configuration | https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz |
 | x264 | 31e19f92f00c7003fa115047ce50978bc98c3a0d | GPL-2.0-or-later | https://github.com/mirror/x264/tree/31e19f92f00c7003fa115047ce50978bc98c3a0d |
 | dav1d | 1.5.3 | BSD-2-Clause | https://downloads.videolan.org/pub/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz |
-| zlib | 1.3.2 | Zlib | https://zlib.net/zlib-1.3.2.tar.xz |
+| zlib | 1.3.2 | Zlib | https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz |
 | heic-rs | 0.1.1 | MIT OR Apache-2.0 | https://crates.io/crates/heic-rs/0.1.1 |
 | UPX release compression | 5.2.1 | GPL-2.0-or-later with special exception for compressed executables | https://github.com/upx/upx/releases/tag/v5.2.1 |
 

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use axum::http::StatusCode;
-use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
 use super::*;
@@ -154,32 +153,22 @@ async fn scan(storage: &Arc<Storage>, config: &Config) -> StorageResult<Manifest
         }
         let mut page = 1u64;
         loop {
-            let data = storage
-                .api(
-                    config,
-                    "fs/list",
-                    Some(json!({
-                        "path":config.remote_path(&path)?, "password":config.directory_password,
-                        "page":page, "per_page":PAGE_SIZE, "refresh":false,
-                    })),
-                )
-                .await?;
-            let total = data
-                .get("total")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| StorageError::upstream("OpenList 目录信息无效"))?;
-            let values = match data.get("content") {
-                Some(Value::Array(values)) => values.as_slice(),
-                Some(Value::Null) if total == 0 => &[],
-                _ => return Err(StorageError::upstream("OpenList 文件列表无效")),
+            let (values, has_next) = match config.provider {
+                Provider::OpenList => {
+                    let listing = storage
+                        .openlist_page(config, &path, page, PAGE_SIZE)
+                        .await?;
+                    if listing.entries.len() > PAGE_SIZE as usize
+                        || (listing.entries.is_empty() && (page - 1) * PAGE_SIZE < listing.total)
+                    {
+                        return Err(StorageError::upstream(
+                            "OpenList 返回的目录分页不完整，请稍后重试",
+                        ));
+                    }
+                    (listing.entries, page * PAGE_SIZE < listing.total)
+                }
+                Provider::WebDav => (storage.webdav_directory(config, &path, true).await?, false),
             };
-            if values.len() > PAGE_SIZE as usize
-                || (values.is_empty() && (page - 1) * PAGE_SIZE < total)
-            {
-                return Err(StorageError::upstream(
-                    "OpenList 返回的目录分页不完整，请稍后重试",
-                ));
-            }
             for value in values {
                 examined += 1;
                 if examined > MAX_ENTRIES {
@@ -187,35 +176,28 @@ async fn scan(storage: &Arc<Storage>, config: &Config) -> StorageResult<Manifest
                         "本次云存储同步超过 250000 个目录项，请缩小根目录后重试",
                     ));
                 }
-                let name = value.get("name").and_then(Value::as_str).unwrap_or("");
-                if name.is_empty()
-                    || name.contains(['/', '\\'])
-                    || name == "."
-                    || name == ".."
-                    || name.chars().any(char::is_control)
-                {
+                let Some(child) = value.child_path(&path) else {
                     storage.sync.lock().await.status.skipped += 1;
                     continue;
-                }
-                let child = format!("{}/{name}", path.trim_end_matches('/'));
-                if config::normalize_path(&child).is_err() {
-                    storage.sync.lock().await.status.skipped += 1;
-                    continue;
-                }
-                if value.get("is_dir").and_then(Value::as_bool) == Some(true) {
+                };
+                if value.is_dir {
                     directories.push_back((child, depth + 1));
                     continue;
                 }
-                if !crate::gallery::is_supported_image(Path::new(name)) {
+                if !crate::gallery::is_supported_image(Path::new(&value.name)) {
                     storage.sync.lock().await.status.skipped += 1;
                     continue;
                 }
-                let size = value.get("size").and_then(Value::as_u64).unwrap_or(0);
-                let modified = value.get("modified").and_then(Value::as_str).unwrap_or("");
-                if modified.len() > 256 {
+                if value.modified.len() > 256 {
                     return Err(StorageError::upstream("OpenList 图片时间信息无效"));
                 }
-                let id = entry_id(&connection, &child, size, modified, PREVIEW_VERSION);
+                let id = entry_id(
+                    &connection,
+                    &child,
+                    value.size,
+                    &revision(&value.modified, value.etag.as_deref()),
+                    PREVIEW_VERSION,
+                );
                 storage.sync.lock().await.status.scanned += 1;
                 let old = previous
                     .get(&child)
@@ -230,17 +212,14 @@ async fn scan(storage: &Arc<Storage>, config: &Config) -> StorageResult<Manifest
                     id,
                     preview_version: PREVIEW_VERSION,
                     path: child.clone(),
-                    size,
-                    modified: modified.into(),
+                    size: value.size,
+                    modified: value.modified,
+                    etag: value.etag,
                     width: 0,
                     height: 0,
                     taken_at_ms: None,
                 };
-                let thumb = value
-                    .get("thumb")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                let thumb = value.thumbnail;
                 let source = storage.clone();
                 let config = config.clone();
                 tasks.spawn(async move {
@@ -258,7 +237,7 @@ async fn scan(storage: &Arc<Storage>, config: &Config) -> StorageResult<Manifest
                     finish_one(storage, &mut tasks, &mut entries).await?;
                 }
             }
-            if page * PAGE_SIZE >= total {
+            if !has_next {
                 break;
             }
             page += 1;

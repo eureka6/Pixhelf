@@ -5,6 +5,8 @@ import { useSidebarNavigation } from "./useSidebarNavigation";
 import { currentLocation, type GalleryLocation } from "./galleryHistory";
 import { ChevronLeft } from "./icons";
 import { useGalleryData } from "./app/useGalleryData";
+import { useGalleryFileDrop } from "./app/useGalleryFileDrop";
+import { useUploadQueue } from "./app/useUploadQueue";
 import { readGalleryResume, useRememberGalleryPosition, type GalleryRestorePosition } from "./app/useGalleryResume";
 import { useGalleryTimeline } from "./app/useGalleryTimeline";
 import { PhotoTimeline } from "./PhotoTimeline";
@@ -15,12 +17,13 @@ import { useViewerReturn } from "./app/useViewerReturn";
 import { errorMessage } from "./app/errors";
 import { useVisualViewport } from "./hooks/useVisualViewport";
 import { galleryPageLookahead } from "./galleryLoading";
-import { lazy } from "react";
-import { DeferredContent } from "./DeferredContent";
+import { UploadDialog } from "./UploadDialog";
+import { SettingsDialog } from "./SettingsDialog";
 import {
   ImageIcon,
   LoaderCircle,
   RefreshCw,
+  Upload,
 } from "./icons";
 import {
   useCallback,
@@ -32,6 +35,7 @@ import {
 } from "react";
 import { formatCount } from "./format";
 import { HomeHeader } from "./HomeHeader";
+import { BackgroundTasks } from "./BackgroundTasks";
 import { useAutoHideTopbar } from "./useAutoHideTopbar";
 import { DEFAULT_IMAGE_FILTERS, imageFilterLabels } from "./GalleryFilters";
 import { contentCategory } from "./contentCategories";
@@ -74,11 +78,6 @@ import { stopMediaPreview } from "./MediaPreview";
 import { galleryHistoryState, readViewerHistoryEntry, viewerHistoryState, type SimilarImagePageState, type ViewerBranch, type ViewerHistoryEntry } from "./viewerHistory";
 
 import { createGalleryHistoryKey, galleryHistoryUrl, readGalleryHistory, restoreImageSearchSource, storeImageSearchSource, withGalleryHistory, type GalleryHistoryEntry } from "./galleryHistory";
-
-const loadUploadDialog = () => import("./UploadDialog").then(module => ({ default: module.UploadDialog }));
-const loadSettingsDialog = () => import("./SettingsDialog").then(module => ({ default: module.SettingsDialog }));
-const UploadDialog = lazy(loadUploadDialog);
-const SettingsDialog = lazy(loadSettingsDialog);
 
 const SIMILAR_PAGE_SIZE = 30;
 
@@ -150,6 +149,14 @@ function App() {
   }, []);
   const [menuOpen, setMenuOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const uploadQueue = useUploadQueue();
+  const { reset: resetUploads, addDrop: addUploadDrop } = uploadQueue;
+  const uploadDestination = albumPath.startsWith("@openlist/") ? "" : albumPath;
+  const openUpload = () => { resetUploads(uploadDestination); setUploadOpen(true); };
+  const closeUpload = () => {
+    if (!uploadQueue.started) resetUploads(uploadDestination);
+    setUploadOpen(false);
+  };
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [infoImage, setInfoImage] = useState<GalleryImage | null>(null);
   const imageSimilarity = useImageSimilarity(querySource, browsingImageSearch, queryRestore);
@@ -165,6 +172,14 @@ function App() {
     if (ids.size) galleryLayoutRef.current?.clearSelection();
   }, []);
   const [viewerImageId, setViewerImageId] = useState<string | null>(null);
+  const openDroppedUpload = useCallback((transfer: DataTransfer) => {
+    if (!resetUploads(uploadDestination)) return;
+    setMenuOpen(false);
+    setUploadOpen(true);
+    void addUploadDrop(transfer);
+  }, [resetUploads, addUploadDrop, uploadDestination]);
+  const uploadDragging = useGalleryFileDrop(!authentication.guest && !uploadOpen && !searchOpen
+    && !settingsOpen && !infoImage && !viewerImageId && !manager.busy && !uploadQueue.pending, openDroppedUpload);
   const [slideshowRequest, setSlideshowRequest] = useState(0);
   const [viewerDiscoveredImages, setViewerDiscoveredImages] = useState<GalleryImage[]>([]);
   const [viewerBranch, setViewerBranch] = useState<ViewerBranch | null>(null);
@@ -179,9 +194,11 @@ function App() {
     resetSimilarSearch, restoreSimilarSearch, searchSimilar, searchVideoFrame, loadMoreSimilar,
   } = useViewerSimilarSearch(Boolean(status?.backgroundComplete));
   const { viewerReturnRequest, viewerAnchorRef, beginViewerReturn, cancelViewerReturn } = useViewerReturn(viewerImageId);
-  const navigation = useSidebarNavigation(Boolean(searchOpen || menuOpen || uploadOpen || viewerImageId || viewerReturnRequest || settingsOpen || infoImage || manager.busy));
+  const navigation = useSidebarNavigation(Boolean(searchOpen || menuOpen || uploadOpen || viewerImageId
+    || viewerReturnRequest || settingsOpen || infoImage));
   const topbar = useAutoHideTopbar(Boolean(searchOpen || menuOpen || uploadOpen || viewerImageId
-    || viewerReturnRequest || settingsOpen || infoImage || navigation.open || navigation.mobileMounted), querySource);
+    || viewerReturnRequest || settingsOpen || infoImage || navigation.open || navigation.mobileMounted
+    || uploadQueue.pending), querySource);
   const filterLabels = imageFilterLabels(imageFilters, textSearchReady ? search : "", categories);
   const viewerImageIdRef = useRef<string | null>(null);
   const viewerHistoryActiveRef = useRef(false);
@@ -217,7 +234,8 @@ function App() {
   useEffect(() => {
     const changed = (event: Event) => {
       const action = (event as CustomEvent<string>).detail;
-      if (action !== "favorite") {
+      if (action === "purge") return;
+      if (action !== "favorite" && action !== "upload") {
         setViewerImageId(null);
         setViewerDiscoveredImages([]);
         updateViewerBranch(null);
@@ -712,11 +730,13 @@ function App() {
 
   return (
     <div
+      ref={navigation.rootRef}
       className="app-shell"
       data-topbar-hidden={topbar.hidden}
       data-sidebar-pinned={navigation.pinned}
       data-sidebar-collapsed={!navigation.open}
       data-mobile-navigation-open={navigation.compact && navigation.open}
+      data-sidebar-swipe-enabled={navigation.swipeEnabled}
       data-viewer-returning={Boolean(viewerReturnRequest)}
       data-viewer-return-image-id={viewerReturnRequest?.imageId}
     >
@@ -738,14 +758,8 @@ function App() {
         section={galleryLocation.section}
         albumsSearch={viewingAlbums}
         menuOpen={menuOpen}
-        onMenuOpenChange={open => {
-          setMenuOpen(open);
-          if (open && !authentication.guest) {
-            // Fetch dialog code while the user chooses an action.
-            void Promise.all([loadUploadDialog(), loadSettingsDialog()]).catch(() => {});
-          }
-        }}
-        onUpload={() => setUploadOpen(true)}
+        onMenuOpenChange={setMenuOpen}
+        onUpload={openUpload}
         onSettings={() => setSettingsOpen(true)}
         onImageSearch={file => openImageSearch({ kind: "upload", file })}
         onSelectionTarget={setSelectionToolbar}
@@ -757,6 +771,8 @@ function App() {
         categoriesHint={categoriesHint}
       />
       <Sidebar navigation={navigation} section={browsingImageSearch ? null : galleryLocation.section}
+        taskControl={<BackgroundTasks status={status} upload={uploadQueue.progress} management={manager.progress}
+          onViewUpload={() => { navigation.closeTransient(); setUploadOpen(true); }} />}
         albumCount={summary?.albums.length} onSettings={() => setSettingsOpen(true)} onChoose={section => navigateGallery({ section, path: "" })} />
       <div
         className="request-progress"
@@ -780,18 +796,6 @@ function App() {
           <h2 className="favorites-images-title">照片与视频</h2>
         </>}
         {albumPath && !browsingImageSearch && <><a className="album-back" href="/?view=albums" onClick={event => { if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); navigateGallery({ section: "albums", path: "" }); }}><ChevronLeft size={17} />返回相册</a><header className="albums-heading"><h1>{summary?.albums.find(album => album.path === albumPath)?.name ?? albumPath.split("/").pop()}</h1></header></>}
-        {status?.videos && <div className="background-video-tasks" aria-label="视频准备任务">
-          {(["playback", "preview"] as const).map(kind => {
-            const job = status.videos![kind];
-            if (!job.total || (job.backgroundComplete && !job.failed)) return null;
-            const label = kind === "playback" ? "视频播放" : "视频预览";
-            return <div key={kind} className="background-video-task">
-              <span>{job.backgroundComplete ? label : `正在准备${label}`} · {job.ready}/{job.total}
-                {job.failed > 0 && ` · ${job.failed} 个失败`}</span>
-              <progress aria-label={`${label}准备进度`} max={job.total} value={job.ready + job.failed} />
-            </div>;
-          })}
-        </div>}
         {pageError && (
           <div className="error-banner" role="alert">
             <span>{pageError}</span>
@@ -877,16 +881,16 @@ function App() {
       {timeline && !viewerImageId && !searchOpen && !settingsOpen && !uploadOpen && !infoImage && !manager.busy && (
         <PhotoTimeline days={timeline.days} activeDate={activeTimelineDate} pending={loading} onNavigate={navigateTimeline} />
       )}
-      {uploadOpen && !authentication.guest && <DeferredContent onClose={() => setUploadOpen(false)}><UploadDialog albums={summary?.albums.filter(album => !album.path.startsWith("@openlist/")) ?? []}
-        initialDestination={albumPath.startsWith("@openlist/") ? "" : albumPath} onClose={() => setUploadOpen(false)}
-        onUploaded={() => window.dispatchEvent(new CustomEvent(MANAGEMENT_CHANGED, { detail: "upload" }))} /></DeferredContent>}
+      {uploadDragging && <div className="gallery-upload-drop" aria-hidden="true">
+        <span><Upload size={26} strokeWidth={1.5} />松开以添加图片或文件夹</span>
+      </div>}
+      {uploadOpen && !authentication.guest && <UploadDialog albums={summary?.albums.filter(album => !album.path.startsWith("@openlist/")) ?? []}
+        queue={uploadQueue} onClose={closeUpload} onFinish={() => { resetUploads(uploadDestination); setUploadOpen(false); }} />}
       {settingsOpen && !authentication.guest && (
-        <DeferredContent onClose={() => setSettingsOpen(false)}>
-          <SettingsDialog
-            onClose={() => setSettingsOpen(false)}
-            onCategoriesSaved={next => { categoriesController.current?.abort(); setCategories(next); setCategoriesHint(""); }}
-          />
-        </DeferredContent>
+        <SettingsDialog
+          onClose={() => setSettingsOpen(false)}
+          onCategoriesSaved={next => { categoriesController.current?.abort(); setCategories(next); setCategoriesHint(""); }}
+        />
       )}
       {viewerIndex >= 0 && (
         <ImageViewer

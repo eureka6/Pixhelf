@@ -1,4 +1,5 @@
 use std::{
+    fs,
     io::{Cursor, Write},
     path::Path,
     sync::Arc,
@@ -23,6 +24,8 @@ pub(super) struct UploadQuery {
     name: String,
     #[serde(default)]
     destination: String,
+    #[serde(default)]
+    subdirectory: String,
 }
 
 pub(super) async fn save(
@@ -37,8 +40,18 @@ pub(super) async fn save(
     let path = tokio::task::spawn_blocking(move || -> Result<String> {
         let _updates = updates;
         let root = index.root.clone();
-        let directory = files::gallery_path(&root, &query.destination, false)?;
-        ensure!(directory.is_dir(), "上传目录不存在，请重新选择");
+        let album = files::gallery_path(&root, &query.destination, false)?;
+        ensure!(album.is_dir(), "上传目录不存在，请重新选择");
+        let destination = match (query.destination.is_empty(), query.subdirectory.is_empty()) {
+            (_, true) => query.destination,
+            (true, false) => query.subdirectory.clone(),
+            (false, false) => format!("{}/{}", query.destination, query.subdirectory),
+        };
+        let directory = files::gallery_path(&root, &destination, true)?;
+        let staging_directory = directory
+            .ancestors()
+            .find(|ancestor| ancestor.is_dir())
+            .context("上传目录不存在，请重新选择")?;
         let extension = Path::new(&query.name)
             .extension()
             .and_then(|value| value.to_str())
@@ -51,11 +64,11 @@ pub(super) async fn save(
             ),
             "请选择 JPG、PNG、WebP、GIF 或 HEIC 图片"
         );
-        // An unrecognized suffix keeps incomplete uploads out of background scans.
+        // Stage on the destination filesystem, without creating folders for invalid images.
         let mut temporary = tempfile::Builder::new()
             .prefix(".pixhelf-upload-")
             .suffix(".tmp")
-            .tempfile_in(&directory)?;
+            .tempfile_in(staging_directory)?;
         temporary.write_all(&bytes).context("无法写入图片")?;
         // Downloads can have a different suffix from their encoded format. Validate
         // the actual image, then normalize its name without re-encoding the original.
@@ -94,13 +107,16 @@ pub(super) async fn save(
                 .into_owned()
         };
         ensure!(name.len() <= 255, "图片文件名过长，请缩短后重试");
-        let relative = if query.destination.is_empty() {
+        let relative = if destination.is_empty() {
             name
         } else {
-            format!("{}/{}", query.destination, name)
+            format!("{destination}/{name}")
         };
         let target = files::gallery_path(&root, &relative, true)?;
         temporary.as_file().sync_all()?;
+        if !query.subdirectory.is_empty() {
+            fs::create_dir_all(&directory).context("无法创建上传目录")?;
+        }
         temporary
             .persist_noclobber(&target)
             .map_err(|error| anyhow::Error::from(error.error))?;
@@ -126,7 +142,18 @@ fn validate(query: &UploadQuery, size: usize) -> Result<()> {
             && !query.name.chars().any(char::is_control),
         "图片文件名无效"
     );
-    ensure!(query.destination.len() <= 4096, "上传目录无效");
+    let separator = usize::from(!query.destination.is_empty() && !query.subdirectory.is_empty());
+    ensure!(
+        query.destination.len() + separator + query.subdirectory.len() <= 4096
+            && (query.subdirectory.is_empty()
+                || query.subdirectory.split('/').all(|part| {
+                    !matches!(part, "" | "." | "..")
+                        && part.len() <= 255
+                        && !part.contains('\\')
+                        && !part.chars().any(char::is_control)
+                })),
+        "上传目录无效"
+    );
     ensure!(
         size > 0 && size <= MAX_UPLOAD_BYTES,
         "每张图片需大于 0 字节且不超过 50 MB"

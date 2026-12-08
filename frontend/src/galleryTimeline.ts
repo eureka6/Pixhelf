@@ -39,9 +39,9 @@ export function layoutTimelineImages(images: GalleryImage[], metrics: GalleryMet
   const items: JustifiedItem<GalleryImage>[] = [];
   if (metrics.width <= 0 || !images.length) return { items, groups, months, height: 0, rowCount: 0 };
   const narrow = metrics.width <= 720;
-  const headingHeight = narrow ? 32 : 36;
-  const monthHeight = narrow ? 48 : 52;
-  const dateGap = narrow ? 12 : 16;
+  const headingHeight = narrow ? 28 : 36;
+  const monthHeight = narrow ? 36 : 52;
+  const dateGap = narrow ? 8 : 16;
   let height = 0, rowCount = 0;
   let group: TimelineGroup | undefined;
   // Months always start a new row; dates inside each month break according

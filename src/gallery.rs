@@ -239,7 +239,7 @@ pub fn scan_gallery(root: &Path, previous: Option<&GalleryIndex>) -> Result<Gall
         .map(|record| (record.relative_path.as_str(), record))
         .collect();
 
-    let mut images = Vec::new();
+    let mut photo_paths = Vec::new();
     let mut videos = HashMap::<(PathBuf, String), Vec<PathBuf>>::new();
     let mut video_paths = Vec::new();
     let mut photo_keys = HashSet::new();
@@ -277,78 +277,38 @@ pub fn scan_gallery(root: &Path, previous: Option<&GalleryIndex>) -> Result<Gall
         if let Some(key) = motion::pairing_key(entry.path()) {
             photo_keys.insert(key);
         }
-
-        let path = entry.into_path();
-        let relative = path
-            .strip_prefix(root)
-            .with_context(|| format!("{} is outside the gallery root", path.display()))?;
-        let Some(relative_path) = path_to_url(relative) else {
-            warn!(path = %path.display(), "已跳过路径不是 UTF-8 编码的图片");
-            continue;
-        };
-        let existing = previous_by_path.get(relative_path.as_str()).copied();
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                warn!(path = %path.display(), %error, "无法读取图片文件信息");
-                if let Some(existing) = existing {
-                    images.push(Arc::clone(existing));
-                }
-                continue;
-            }
-        };
-        let fingerprint = FileFingerprint::from_metadata(&metadata);
-
-        if let Some(existing) = existing
-            && existing.size == fingerprint.size
-            && existing.modified_ns == fingerprint.modified_ns
-        {
-            images.push(Arc::clone(existing));
-            continue;
-        }
-
-        let (width, height, taken_at_ms) = match probe_image(&path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                warn!(path = %path.display(), %error, "无法读取图片尺寸");
-                if let Some(existing) = existing {
-                    images.push(Arc::clone(existing));
-                }
-                continue;
-            }
-        };
-        let album = relative
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .and_then(path_to_url)
-            .unwrap_or_default();
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&relative_path)
-            .to_owned();
-        let id = image_id(&relative_path, fingerprint.size, fingerprint.modified_ns);
-        let search_key = relative_path.to_lowercase();
-        let motion = motion::embedded_video(&path);
-
-        images.push(Arc::new(ImageRecord {
-            cloud: None,
-            id,
-            path,
-            relative_path,
-            search_key,
-            name,
-            album,
-            width,
-            height,
-            size: fingerprint.size,
-            modified_ms: fingerprint.modified_ms,
-            taken_at_ms,
-            modified_ns: fingerprint.modified_ns,
-            motion,
-            video: None,
-        }));
+        photo_paths.push(entry.into_path());
     }
+
+    let scan_batch = |paths: &[PathBuf]| -> Result<Vec<_>> {
+        paths
+            .iter()
+            .filter_map(|path| scan_photo(root, path, &previous_by_path).transpose())
+            .collect()
+    };
+    let worker_count = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
+    let mut images = if previous.is_none() && worker_count > 1 && photo_paths.len() >= 64 {
+        // Join in directory traversal order so photos that compare equal retain
+        // their order. Pair motion companions after all photo metadata is read.
+        let chunk_size = photo_paths.len().div_ceil(worker_count);
+        std::thread::scope(|scope| -> Result<Vec<_>> {
+            let workers = photo_paths
+                .chunks(chunk_size)
+                .map(|paths| scope.spawn(move || scan_batch(paths)))
+                .collect::<Vec<_>>();
+            let mut images = Vec::with_capacity(photo_paths.len());
+            for worker in workers {
+                images.extend(
+                    worker
+                        .join()
+                        .map_err(|_| anyhow!("photo scan worker stopped"))??,
+                );
+            }
+            Ok(images)
+        })?
+    } else {
+        scan_batch(&photo_paths)?
+    };
 
     for image in &mut images {
         if image
@@ -460,6 +420,74 @@ pub fn scan_gallery(root: &Path, previous: Option<&GalleryIndex>) -> Result<Gall
     Ok(index)
 }
 
+fn scan_photo(
+    root: &Path,
+    path: &Path,
+    previous_by_path: &HashMap<&str, &Arc<ImageRecord>>,
+) -> Result<Option<Arc<ImageRecord>>> {
+    let relative = path
+        .strip_prefix(root)
+        .with_context(|| format!("{} is outside the gallery root", path.display()))?;
+    let Some(relative_path) = path_to_url(relative) else {
+        warn!(path = %path.display(), "已跳过路径不是 UTF-8 编码的图片");
+        return Ok(None);
+    };
+    let existing = previous_by_path.get(relative_path.as_str()).copied();
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            warn!(path = %path.display(), %error, "无法读取图片文件信息");
+            return Ok(existing.cloned());
+        }
+    };
+    let fingerprint = FileFingerprint::from_metadata(&metadata);
+    if let Some(existing) = existing
+        && existing.size == fingerprint.size
+        && existing.modified_ns == fingerprint.modified_ns
+    {
+        return Ok(Some(Arc::clone(existing)));
+    }
+
+    let (width, height, taken_at_ms) = match probe_image(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            warn!(path = %path.display(), %error, "无法读取图片尺寸");
+            return Ok(existing.cloned());
+        }
+    };
+    let album = relative
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .and_then(path_to_url)
+        .unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&relative_path)
+        .to_owned();
+    let id = image_id(&relative_path, fingerprint.size, fingerprint.modified_ns);
+    let search_key = relative_path.to_lowercase();
+    let motion = motion::embedded_video(path);
+
+    Ok(Some(Arc::new(ImageRecord {
+        cloud: None,
+        id,
+        path: path.to_owned(),
+        relative_path,
+        search_key,
+        name,
+        album,
+        width,
+        height,
+        size: fingerprint.size,
+        modified_ms: fingerprint.modified_ms,
+        taken_at_ms,
+        modified_ns: fingerprint.modified_ns,
+        motion,
+        video: None,
+    })))
+}
+
 fn index_revision(images: &[Arc<ImageRecord>], albums: &[Album]) -> String {
     let mut hasher = blake3::Hasher::new();
     // The flat album catalog excludes empty and container-only directories.
@@ -488,10 +516,27 @@ fn probe_image(path: &Path) -> Result<(u32, u32, Option<i64>)> {
     }
     let reader = ImageReader::open(path)?.with_guessed_format()?;
     let format = reader.format();
+    if format == Some(image::ImageFormat::Jpeg) {
+        // The image crate's JPEG decoder buffers the whole file. Drive the same
+        // decoder with a buffered file to read only the headers during a scan.
+        let options = zune_core::options::DecoderOptions::default()
+            .set_strict_mode(false)
+            .set_max_width(usize::MAX)
+            .set_max_height(usize::MAX);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(reader.into_inner(), options);
+        decoder.decode_headers()?;
+        let (width, height) = decoder.dimensions().context("missing JPEG dimensions")?;
+        let exif = decoder.exif();
+        let orientation = exif
+            .and_then(|data| Orientation::from_exif_chunk(data))
+            .unwrap_or(Orientation::NoTransforms);
+        let (width, height) = oriented_dimensions(width as u32, height as u32, orientation);
+        let taken_at_ms = exif.cloned().and_then(crate::photo_date::from_exif);
+        return Ok((width, height, taken_at_ms));
+    }
     let mut decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
-    // JPEG/WebP already load EXIF to determine orientation. Reuse those bytes
-    // instead of opening every image again and scanning its pixel data.
+    // Reuse the metadata from the decoder. PNG EXIF can also follow the pixel data.
     let taken_at_ms = match decoder.exif_metadata().ok().flatten() {
         Some(exif) => crate::photo_date::from_exif(exif),
         None if format == Some(image::ImageFormat::Png) => {
@@ -545,6 +590,33 @@ fn path_to_url(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_jpeg_orientation_and_date_during_scan() {
+        use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("portrait.jpg");
+        let mut encoder = JpegEncoder::new(fs::File::create(path).unwrap());
+        let exif = [
+            b"II*\0\x08\0\0\0\x02\0".as_slice(),
+            b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0", // Orientation = 6
+            b"\x32\x01\x02\0\x14\0\0\0\x26\0\0\0", // DateTime at offset 38
+            b"\0\0\0\0",
+            b"2024:03:06 10:23:45\0",
+        ]
+        .concat();
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .encode(&[0; 12 * 8 * 3], 12, 8, image::ExtendedColorType::Rgb8)
+            .unwrap();
+
+        let index = scan_gallery(directory.path(), None).unwrap();
+        let image = &index.images[0];
+        assert_eq!((image.width, image.height), (8, 12));
+        let timestamp = time::macros::datetime!(2024-03-06 10:23:45 UTC).unix_timestamp() * 1000;
+        assert_eq!(image.taken_at_ms, Some(timestamp));
+    }
 
     #[test]
     fn path_lookup_preserves_exact_names_and_shared_visibility() {

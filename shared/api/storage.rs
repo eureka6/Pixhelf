@@ -2,15 +2,26 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+pub enum StorageProvider {
+    #[default]
+    OpenList,
+    WebDav,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum StorageAuthMode {
     #[default]
     Password,
     Token,
+    Anonymous,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StorageConfigInput {
+    #[serde(default)]
+    pub provider: StorageProvider,
     pub name: String,
     pub url: String,
     pub root_path: String,
@@ -28,6 +39,8 @@ pub struct StorageConfigInput {
 #[serde(rename_all = "camelCase")]
 pub struct StorageConfig {
     pub configured: bool,
+    #[serde(default)]
+    pub provider: StorageProvider,
     pub name: String,
     pub url: String,
     pub root_path: String,

@@ -94,7 +94,7 @@ export const Albums = forwardRef<AlbumsHandle, {
             <div className="album-cover"><BookImage size={42} strokeWidth={1.2} />{covers.map((id, layer) => <div className="album-cover-sheet" data-layer={layer} key={id}><img src={`/api/images/${encodeURIComponent(id)}/thumbnail`} alt="" loading="lazy" decoding="async" draggable={false} /></div>)}</div>
             <div className="album-caption"><h2 className="album-name" title={album.name}>{album.name}</h2><div className="album-markers">{manager.favoriteAlbums.has(album.path) && <span aria-label="已收藏相册"><Heart size={13} fill="currentColor" /></span>}{manager.privateAlbums.has(album.path) && <span title="未分享">私密</span>}</div><span className="album-size">{album.count}</span></div>
           </a>
-          <div className="album-path" title={album.path}><span>{album.path.startsWith("@openlist/") ? `云存储 · /${album.path.split("/").slice(2).join("/")}` : album.path}</span></div>
+          <div className="album-path" title={album.path}><span>{album.path.startsWith("@openlist/") ? `外部存储 · /${album.path.split("/").slice(2).join("/")}` : album.path}</span></div>
           {!authentication.guest && <button type="button" className="photo-card-select album-select" role="checkbox" aria-checked={ids.has(album.path)} aria-label={`选择相册 ${album.name}`} disabled={manager.busy} onClick={() => toggle(album.path)}><Check size={15} /></button>}
         </article>;
       })}

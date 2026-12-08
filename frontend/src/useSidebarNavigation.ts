@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useMobileSidebarSwipe } from "./useMobileSidebarSwipe";
 
 const REGION = ".desktop-sidebar, .gallery-sidebar-toggle, .topbar-brand";
 type Pointer = { pointerType: string; relatedTarget?: EventTarget | null; buttons?: number };
 
 export function useSidebarNavigation(disabled: boolean) {
+  const rootRef = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(() => matchMedia("(max-width: 720px)").matches);
   const [mode, setMode] = useState<"closed" | "hover" | "pinned">("closed");
   const leaveTimer = useRef(0);
   const [mobileMounted, setMobileMounted] = useState(false);
+  const [mobileDragging, setMobileDragging] = useState(false);
   const focusOnOpen = useRef(false);
   const cancel = useCallback(() => {
     clearTimeout(leaveTimer.current);
@@ -28,6 +31,7 @@ export function useSidebarNavigation(disabled: boolean) {
     setMode(current => current === "closed" ? "hover" : current);
   };
   const leave = (event: Pointer) => {
+    if (compact || event.pointerType !== "mouse") return;
     if (event.relatedTarget instanceof Element && event.relatedTarget.closest(REGION)) return;
     cancel();
     leaveTimer.current = window.setTimeout(() => {
@@ -45,11 +49,18 @@ export function useSidebarNavigation(disabled: boolean) {
   useEffect(() => { if (disabled) closeTransient(); }, [disabled, closeTransient]);
   useEffect(() => cancel, [cancel]);
   const open = mode === "pinned" || (!disabled && mode === "hover");
+  const swipeEnabled = compact && !disabled && !open;
+  const startSwipe = useCallback(() => setMobileDragging(true), []);
+  const finishSwipe = useCallback((opened: boolean) => {
+    setMobileDragging(false);
+    if (opened) setMode("pinned");
+  }, []);
+  useMobileSidebarSwipe(rootRef, swipeEnabled, startSwipe, finishSwipe);
   useLayoutEffect(() => {
-    if (compact && open) { setMobileMounted(true); return; }
+    if (compact && (open || mobileDragging)) { setMobileMounted(true); return; }
     const timer = window.setTimeout(() => setMobileMounted(false), matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 240);
     return () => window.clearTimeout(timer);
-  }, [compact, open]);
+  }, [compact, open, mobileDragging]);
   useLayoutEffect(() => {
     if (open && focusOnOpen.current) {
       focusOnOpen.current = false;
@@ -78,7 +89,8 @@ export function useSidebarNavigation(disabled: boolean) {
       window.removeEventListener("blur", blur);
     };
   }, [open, compact, mode, close, closeTransient]);
-  return { open, compact, pinned: !compact && mode === "pinned", disabled, mobileMounted: compact && (open || mobileMounted),
+  return { open, compact, pinned: !compact && mode === "pinned", disabled, rootRef, swipeEnabled, mobileDragging,
+    mobileMounted: compact && (open || mobileDragging || mobileMounted),
     enter, leave, cancel, close, closeTransient, toggle };
 }
 

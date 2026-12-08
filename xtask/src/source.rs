@@ -38,7 +38,6 @@ const FILES: &[&str] = &[
 ];
 const TREES: &[&str] = &[
     ".cargo",
-    ".forgejo",
     "src",
     "shared",
     "docs",
@@ -90,6 +89,10 @@ fn inputs(root: &Path, local_tests: bool) -> Result<Vec<PathBuf>> {
     for name in FILES.iter().chain(TREES) {
         collect(&root.join(name), &mut selected)
             .with_context(|| format!("source input: {name}"))?;
+    }
+    let forgejo = root.join(".forgejo");
+    if forgejo.try_exists()? {
+        collect(&forgejo, &mut selected).context("source input: .forgejo")?;
     }
     for name in ["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"] {
         let path = root.join(name);

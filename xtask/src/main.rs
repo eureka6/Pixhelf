@@ -29,7 +29,7 @@ enum Task {
     Dev(dev::Options),
     /// Open a local Pixhelf session with sample media and live updates.
     #[cfg(windows)]
-    Preview,
+    Preview(dev::PreviewOptions),
     /// Build a test bundle, or just its web update archive.
     Package(package::Options),
     /// Archive the current source tree without galleries, credentials or build output.
@@ -65,7 +65,7 @@ fn execute(root: &Path, task: Task) -> Result<()> {
         ),
         Task::Dev(options) => dev::run(root, options),
         #[cfg(windows)]
-        Task::Preview => dev::preview(root),
+        Task::Preview(options) => dev::preview(root, options),
         Task::Package(options) => package::run(root, options),
         Task::Source(options) => source::run(root, options),
     }
@@ -88,18 +88,27 @@ async fn shutdown_signal() -> Result<()> {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(windows)]
+    let preview_window = matches!(&cli.command, Task::Preview(_))
+        && std::env::var_os("PIXHELF_PREVIEW_WINDOW").is_some_and(|value| value == "1");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("project directory")
         .to_owned();
     let mut task = tokio::task::spawn_blocking(move || execute(&root, cli.command));
     tokio::select! {
-        result = &mut task => result?,
+        biased;
         signal = shutdown_signal() => {
             process::cancel();
             let _ = task.await;
+            #[cfg(windows)]
+            if preview_window && signal.is_ok() {
+                println!("实机测试已停止，窗口将在 2 秒后关闭。");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
             signal
-        }
+        },
+        result = &mut task => result?,
     }
 }
 

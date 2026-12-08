@@ -253,7 +253,7 @@ async fn trash(State(store): State<Arc<Management>>) -> Result<Response, Failure
         let entries = if root.as_os_str().is_empty() { Vec::new() } else { read_trash(&root)? };
         Ok(entries.into_iter().map(|entry| json!({"id":entry.id, "name":entry.name, "originalPath":entry.original_path, "deletedAt":entry.deleted_at, "album":entry.album, "fileCount":entry.files.len(), "size":entry.files.iter().map(|file| file.size).sum::<u64>()})).collect::<Vec<_>>())
     }).await.context("读取回收站失败")??;
-    Ok(private_json(json!({"items": entries})))
+    Ok(private_json(json!({"items": entries, "canPurge": true})))
 }
 
 fn update_record(
@@ -265,7 +265,7 @@ fn update_record(
 ) -> Result<()> {
     ensure!(
         record.cloud.is_none() || input.action == Action::Favorite,
-        "云存储照片支持收藏和下载；移动或删除请在 OpenList 中操作"
+        "外部存储照片支持收藏和下载。移动或删除请在原服务中操作"
     );
     let mut updated = favorites.clone();
     match input.action {
@@ -332,7 +332,7 @@ fn update_record(
                 return Err(error);
             }
         }
-        Action::Restore => bail!("无效操作"),
+        Action::Restore | Action::Purge => bail!("无效操作"),
     }
     *favorites = updated;
     Ok(())
@@ -366,6 +366,38 @@ async fn batch(
         .clone()
         .try_lock_owned()
         .map_err(|_| anyhow::anyhow!("另一项管理操作正在进行，请稍后重试"))?;
+    if input.action == Action::Purge {
+        if input.kind != SelectionKind::Images || !input.ids.iter().all(|id| files::valid_id(id)) {
+            return Err(anyhow::anyhow!("请选择回收站中的项目").into());
+        }
+        let root = store.app.index.read().await.root.clone();
+        let results = tokio::task::spawn_blocking(move || -> Result<_> {
+            let _updates = updates;
+            ensure!(!root.as_os_str().is_empty(), "图库目录不可用");
+            let trash = read_trash(&root)?;
+            Ok(input
+                .ids
+                .into_iter()
+                .map(|id| {
+                    let error = trash
+                        .iter()
+                        .find(|entry| entry.id == id)
+                        .context("回收站项目已变化，请刷新")
+                        .and_then(|entry| files::purge(&root, entry))
+                        .err()
+                        .map(|error| message(&error));
+                    ItemResult {
+                        ok: error.is_none(),
+                        id,
+                        error,
+                    }
+                })
+                .collect::<Vec<_>>())
+        })
+        .await
+        .context("彻底删除中断，请刷新回收站查看结果")??;
+        return Ok(private_json(BatchResponse { results }));
+    }
     let mut index = store.app.index.clone().write_owned().await;
     let directory = store.directory.clone();
     let thumbnails = store.app.thumbnails.clone();
@@ -428,7 +460,7 @@ async fn batch(
                     {
                         ensure!(
                             input.action == Action::Favorite,
-                            "云存储相册支持收藏和下载；移动或删除请在 OpenList 中操作"
+                            "外部存储相册支持收藏和下载。移动或删除请在原服务中操作"
                         );
                         if input.favorite.context("请选择收藏或取消收藏")? {
                             favorites.paths.insert(id.to_owned());

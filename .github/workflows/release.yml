@@ -1,0 +1,110 @@
+name: Release Linux binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            asset: pixhelf-amd64-linux
+            machine: Advanced Micro Devices X86-64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            asset: pixhelf-arm64-linux
+            machine: AArch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      BINARY_ARCH: ${{ matrix.arch }}
+      BINARY_NAME: ${{ matrix.asset }}
+      ELF_MACHINE: ${{ matrix.machine }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Verify tag version
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
+          test "$GITHUB_REF_NAME" = "v$version"
+          node -e 'const m=require("./frontend/package.json"); const l=require("./frontend/package-lock.json"); if ([m.version,l.version,l.packages[""].version].some(v=>v!==process.argv[1])) process.exit(1)' "$version"
+      - name: Prepare build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils file musl-tools nasm pkg-config python3-venv
+          rust_version=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$rust_version" --profile minimal --no-self-update
+          rustup target add "$BINARY_ARCH-unknown-linux-musl" --toolchain "$rust_version"
+          python3 -m venv "$RUNNER_TEMP/pixhelf-tools"
+          "$RUNNER_TEMP/pixhelf-tools/bin/pip" install --disable-pip-version-check \
+            cargo-zigbuild==0.23.0 ziglang==0.16.0 meson==1.10.0 ninja==1.13.0
+          echo "$RUNNER_TEMP/pixhelf-tools/bin" >> "$GITHUB_PATH"
+          echo "CARGO_ZIGBUILD_PYTHON_PATH=$RUNNER_TEMP/pixhelf-tools/bin/python" >> "$GITHUB_ENV"
+      - name: Build and verify standalone file
+        run: |
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run build
+          target="$BINARY_ARCH-unknown-linux-musl"
+          export PIXHELF_SKIP_FRONTEND_BUILD=1
+          export PIXHELF_MEDIA_CC="$CARGO_ZIGBUILD_PYTHON_PATH -m ziglang cc -target $BINARY_ARCH-linux-musl"
+          sh packaging/build-media-runtime.sh "$target" target/media
+          cargo zigbuild --release --locked --target "$target"
+          binary="target/$target/release/pixhelf"
+          readelf -h "$binary" | grep -F "$ELF_MACHINE"
+          sh packaging/pack-release.sh "$binary" "dist/$BINARY_NAME"
+          env PATH=/nonexistent "dist/$BINARY_NAME" --help >/dev/null
+          env PATH=/nonexistent "dist/$BINARY_NAME" --check-media
+      - name: Archive corresponding media sources
+        if: matrix.arch == 'x86_64'
+        run: |
+          tar -cJf dist/pixhelf-media-sources.tar.xz \
+            packaging/build-media-runtime.sh packaging/pack-release.sh \
+            packaging/assets.rs packaging/THIRD_PARTY.md target/media/sources/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            dist/${{ matrix.asset }}
+            dist/pixhelf-media-sources.tar.xz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pixhelf-*-linux
+          merge-multiple: true
+          path: release
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v version="${GITHUB_REF_NAME#v}" '
+            $1 == "##" && found { exit }
+            $1 == "##" && $2 == version { found = 1; next }
+            found { print }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > release-notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "${GITHUB_REF_NAME#v}" \
+            --notes-file release-notes.md release/pixhelf-amd64-linux \
+            release/pixhelf-arm64-linux release/pixhelf-media-sources.tar.xz
