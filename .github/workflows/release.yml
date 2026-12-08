@@ -1,9 +1,10 @@
-name: Release Linux binaries
+name: Release Linux binaries and Docker image
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -38,10 +39,13 @@ jobs:
           node-version-file: .node-version
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Verify tag version
+      - name: Verify release version
+        shell: bash
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
-          test "$GITHUB_REF_NAME" = "v$version"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
           node -e 'const m=require("./frontend/package.json"); const l=require("./frontend/package-lock.json"); if ([m.version,l.version,l.packages[""].version].some(v=>v!==process.argv[1])) process.exit(1)' "$version"
       - name: Prepare build tools
         run: |
@@ -84,6 +88,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -108,3 +113,57 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "${GITHUB_REF_NAME#v}" \
             --notes-file release-notes.md release/pixhelf-amd64-linux \
             release/pixhelf-arm64-linux release/pixhelf-media-sources.tar.xz
+
+  publish-image:
+    name: Publish scratch image to Docker Hub
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE: docker.io/eureka6688/pixhelf
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pixhelf-*-linux
+          merge-multiple: true
+          path: dist
+      - name: Set image version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
+          echo "tag=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME || vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push versioned image
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.tag }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.tag }}
+            REVISION=${{ github.sha }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+      - name: Verify published image
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          ref="$IMAGE@$IMAGE_DIGEST"
+          docker buildx imagetools inspect --raw "$ref" | jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture]
+            | sort == ["amd64", "arm64"]
+          '
+          docker run --rm "$ref" --check-media
+      - name: Update latest for a stable release
+        if: ${{ !contains(steps.version.outputs.tag, '-') }}
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$IMAGE_DIGEST"
