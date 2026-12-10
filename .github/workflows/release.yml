@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   build:
-    strategy:
+    strategy: &release-matrix
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -39,7 +39,7 @@ jobs:
             machine: AArch64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
-    env:
+    env: &release-build-env
       BINARY_ARCH: ${{ matrix.arch }}
       BINARY_NAME: ${{ matrix.asset }}
       ELF_MACHINE: ${{ matrix.machine }}
@@ -48,7 +48,7 @@ jobs:
       ZIG_VERSION: '0.16.0'
       MESON_VERSION: '1.10.0'
       NINJA_VERSION: '1.13.0'
-    steps:
+    steps: &release-build-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -90,16 +90,24 @@ jobs:
             target/media/sources
             target/frontend-cache/packed
           key: media-linux-${{ matrix.arch }}-zig${{ env.ZIG_VERSION }}-meson${{ env.MESON_VERSION }}-ninja${{ env.NINJA_VERSION }}-${{ hashFiles('packaging/build-media-runtime.sh') }}
+      - name: Confirm native media cache hit
+        if: steps.media-cache.outputs.cache-hit == 'true'
+        run: echo 'Native media cache hit'
       - name: Build native media runtime
         run: |
           export PIXHELF_MEDIA_CC="$CARGO_ZIGBUILD_PYTHON_PATH -m ziglang cc -target $BINARY_ARCH-linux-musl"
           sh packaging/build-media-runtime.sh "$BINARY_ARCH-unknown-linux-musl" target/media
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
         with:
+          shared-key: linux-release
           workspaces: . -> target/release-cache
           cache-bin: false
           key: musl-${{ matrix.arch }}-zig${{ env.ZIG_VERSION }}-zigbuild${{ env.CARGO_ZIGBUILD_VERSION }}
           save-if: ${{ (github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+      - name: Confirm exact Rust cache hit
+        if: steps.rust-cache.outputs.cache-hit == 'true'
+        run: echo 'Exact Rust cache hit'
       - name: Build frontend assets
         run: |
           npm --prefix frontend ci --no-audit --no-fund
@@ -131,18 +139,28 @@ jobs:
           env PATH=/nonexistent "dist/$BINARY_NAME" --help >/dev/null
           env PATH=/nonexistent "dist/$BINARY_NAME" --check-media
       - name: Archive corresponding media sources
-        if: matrix.arch == 'x86_64'
+        if: github.job == 'build' && matrix.arch == 'x86_64'
         run: |
           tar -cJf dist/pixhelf-media-sources.tar.xz \
             packaging/build-media-runtime.sh packaging/pack-release.sh \
             packaging/assets.rs packaging/THIRD_PARTY.md target/media/sources/
       - uses: actions/upload-artifact@v4
+        if: github.job == 'build'
         with:
           name: ${{ matrix.asset }}
           path: |
             dist/${{ matrix.asset }}
             dist/pixhelf-media-sources.tar.xz
           if-no-files-found: error
+
+  warm-build:
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.4.1-beta.2'
+    needs: build
+    strategy: *release-matrix
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env: *release-build-env
+    steps: *release-build-steps
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
