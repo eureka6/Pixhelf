@@ -23,22 +23,37 @@
 - **整理图库** · 使用相册、收藏和回收站，支持拖放上传与原文件下载。
 - **接入外部存储** · 支持 OpenList 和 WebDAV。服务器保存预览，打开照片时加载原图。
 
-## 实况照片与文件操作
-
-内嵌动态片段的照片直接使用原文件。分开的照片和视频放在同一目录，主文件名相同且识别到匹配的 Apple 媒体标识时会自动配对。导出时丢失标识的，可以把配套视频命名为 `IMG_001.live.mov`、`IMG_001.live.mp4` 或 `IMG_001.live.m4v`，对应照片例如 `IMG_001.jpg`。普通同名视频会单独显示。遇到多个匹配候选时，先确认文件内容再整理。
-
-移动、复制或删除实况照片会同时处理已配对的视频。相册卡片只统计本目录媒体，整册移动、删除和下载包含下级目录及非媒体文件，请查看确认框中的数量与大小。访客分享按单个相册设置。
-
 ## 部署
 
-推荐使用 **Docker Compose**，支持 Linux amd64 和 arm64。保存 [compose.yml](./compose.yml)，在同目录运行：
+推荐使用 **Docker Compose**，支持 Linux amd64 和 arm64。在部署目录中新建 [`compose.yml`](./compose.yml)，复制以下完整配置。
+
+```yaml
+services:
+  pixhelf:
+    image: eureka6688/pixhelf:latest
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    volumes:
+      - "./pic:/data/pic"
+      - pixhelf-data:/data/.pixhelf-data
+
+volumes:
+  pixhelf-data:
+```
+
+默认图库目录是 `compose.yml` 同级的 `pic/`。如果已有图库，可将配置中的 `./pic` 换成图库的绝对路径，并跳过下面的 `mkdir` 命令。
+
+在 `compose.yml` 所在目录运行以下命令。
 
 ```bash
 mkdir -p pic
 docker compose up -d
 ```
 
-将照片和视频放入 `pic/`，打开 `http://服务器地址:3002` 创建管理员即可。也可以从 [Releases](https://github.com/eureka6/Pixhelf/releases) 下载对应架构的 Linux 单文件。
+将照片和视频放入图库目录，打开 `http://服务器地址:3002` 创建管理员账号。
+
+也可以从 [Releases](https://github.com/eureka6/Pixhelf/releases) 下载对应架构的 Linux 单文件。
 
 ## 外部代码与组件
 
