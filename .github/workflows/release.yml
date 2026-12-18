@@ -2,34 +2,25 @@ name: Release Linux binaries and Docker image
 
 on:
   push:
-    # Tag runs can restore caches from the default branch.
-    branches:
-      - master
     tags:
       - 'v*'
-    paths:
-      - '.github/workflows/release.yml'
-      - '.cargo/config.toml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'packaging/build-media-runtime.sh'
-      - 'build.rs'
-      - 'packaging/assets.rs'
-      - 'frontend/package-lock.json'
-      - 'frontend/libmedia-assets.json'
-      - 'packaging/release-tools.txt'
   workflow_dispatch:
+    inputs:
+      warm_cache_only:
+        description: 'Only verify builds and warm caches on the default branch (no publishing)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'push' && github.ref_type == 'branch' && 'warm' || 'publish' }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+  group: release-${{ inputs.warm_cache_only && 'warm' || 'publish' }}-${{ github.ref }}
+  cancel-in-progress: ${{ inputs.warm_cache_only == true }}
 
 jobs:
   build:
+    if: ${{ !inputs.warm_cache_only || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     strategy:
       matrix:
         include:
@@ -48,7 +39,7 @@ jobs:
       BINARY_NAME: ${{ matrix.asset }}
       ELF_MACHINE: ${{ matrix.machine }}
       CARGO_TARGET_DIR: target/release-cache
-      RELEASE_ASSETS: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+      RELEASE_ASSETS: ${{ !inputs.warm_cache_only }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -201,7 +192,7 @@ jobs:
 
   publish-image:
     name: Publish scratch image to Docker Hub
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    if: ${{ !inputs.warm_cache_only }}
     needs: build
     runs-on: ubuntu-24.04
     env:

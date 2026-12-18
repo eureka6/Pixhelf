@@ -17,9 +17,10 @@ cargo build --release --locked
 
 [GitHub Actions](../.github/workflows/release.yml) 在 amd64 和 arm64 的原生运行器上分别使用 `musl-gcc` 构建静态程序。每个架构只编译一次。Docker 镜像直接使用原生文件，便于 Linux 复用和回收可执行文件页。单文件下载版使用 UPX 压缩，大小上限为 25 MiB。工作流核对版本、CPU 架构与静态链接，并在清空工具搜索路径后分别检查两份成品的内嵌媒体工具。
 
-- `master` 上的依赖和构建配置变更会预热缓存并检查原生 Release，跳过下载版打包和发布。新的预热任务会取消同分支上尚未完成的预热。
-- 推送与项目版本匹配的 `v*` 标签会发布 Linux 文件、对应的媒体源码包和 Docker Hub 多架构镜像。
-- 手动运行工作流也会推送 Docker Hub 镜像。只在本机验收时使用上面的本机构建命令。
+- 仅推送 `v*` 标签时自动运行发布工作流。分支推送不会触发构建，同时推送 `master` 和版本标签也只运行一次。标签必须与项目版本匹配。
+- 标签发布包含 Linux 文件、对应的媒体源码包和 Docker Hub 多架构镜像。
+- 如需预热缓存，在 GitHub Actions 中选择默认分支 `master`，手动运行工作流并勾选 `warm_cache_only`。该模式只构建和验证原生程序，跳过打包和发布。等预热完成后再推送标签，标签构建即可复用默认分支缓存。
+- 手动运行时若未勾选 `warm_cache_only`，仍会推送 Docker Hub 镜像。只在本机验收时使用上面的本机构建命令。
 - 镜像发布后检查平台清单和媒体工具。稳定版本通过检查后更新 `latest`，推送 `vX.Y.Z-beta.N` 标签只更新对应版本和 `beta`，GitHub 将其标为预发布。
 
 工作流分别缓存 Rust 依赖、[发布工具](../packaging/release-tools.txt)、播放器资源和各架构的原生媒体组件。先运行 `npm ci`，再恢复 `frontend/node_modules/.cache/` 下的播放器模块，构建时校验内容。Brotli 压缩缓存位于 `target/frontend-cache/packed/`。Linux 原生媒体构建缓存位于 `target/media/`，可用 `PIXHELF_MEDIA_JOBS` 限制并发。Buildx 从 `latest` 读取构建缓存，以复用未变动的模型层。
