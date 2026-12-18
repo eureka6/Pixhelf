@@ -10,6 +10,7 @@ import { useModalDialog } from "./useModalDialog";
 export function TrashView({ search, toolbarTarget }: { search: string; toolbarTarget: HTMLDivElement | null }) {
   const manager = useManagement();
   const [items, setItems] = useState<TrashItem[]>([]);
+  const [skipped, setSkipped] = useState(0);
   const [canPurge, setCanPurge] = useState(false);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [loading, setLoading] = useState(true);
@@ -22,9 +23,10 @@ export function TrashView({ search, toolbarTarget }: { search: string; toolbarTa
     requestRef.current = controller;
     setLoading(true); setError("");
     try {
-      const { items, canPurge } = await getTrashItems(controller.signal);
+      const { items, canPurge, skipped } = await getTrashItems(controller.signal);
       if (controller.signal.aborted) return;
       setItems(items);
+      setSkipped(skipped ?? 0);
       setCanPurge(canPurge === true);
       const ids = new Set(items.map(item => item.id));
       setSelected(current => new Set([...current].filter(id => ids.has(id))));
@@ -60,9 +62,10 @@ export function TrashView({ search, toolbarTarget }: { search: string; toolbarTa
   };
   return <section className="trash-page" aria-labelledby="trash-title" aria-busy={loading}>
     <header className="management-page-heading"><h1 id="trash-title"><Trash2 size={23} />回收站</h1><span>恢复后回到原相册</span></header>
+    {!loading && skipped > 0 && <p role="status">已跳过 {skipped} 条异常记录，文件仍保留在回收站目录，请检查存储。</p>}
     {error && <div className="error-banner" role="alert"><span>{error}</span><button type="button" aria-label="重新加载回收站" onClick={() => void load()}><RefreshCw size={17} /></button></div>}
     {loading ? <p className="trash-loading" role="status"><LoaderCircle className="spin" size={20} />正在读取回收站…</p> : visible.length ? <>
-      <div className="trash-tools"><label><input type="checkbox" aria-label="选择回收站已显示项目" disabled={manager.busy} checked={visible.slice(0, MAX_SELECTION).every(item => selected.has(item.id))} onChange={event => setSelected(new Set(event.currentTarget.checked ? visible.slice(0, MAX_SELECTION).map(item => item.id) : []))} />全选已显示项目</label></div>
+      <div className="trash-tools"><label><input type="checkbox" aria-label={visible.length > MAX_SELECTION ? `选择前 ${MAX_SELECTION} 项` : "选择回收站已显示项目"} disabled={manager.busy} checked={visible.slice(0, MAX_SELECTION).every(item => selected.has(item.id))} onChange={event => setSelected(new Set(event.currentTarget.checked ? visible.slice(0, MAX_SELECTION).map(item => item.id) : []))} />{visible.length > MAX_SELECTION ? `选择前 ${MAX_SELECTION} 项（共 ${visible.length} 项）` : "全选已显示项目"}</label></div>
       <ul className="trash-list">{visible.map(item => <li key={item.id} data-selected={selected.has(item.id)}>
         <input type="checkbox" aria-label={`选择 ${item.name}`} checked={selected.has(item.id)} disabled={manager.busy} onChange={() => setSelected(current => { const next = new Set(current); if (!next.delete(item.id) && next.size < MAX_SELECTION) next.add(item.id); return next; })} />
         {item.album ? <Folder size={23} /> : <Trash2 size={23} />}<div className="trash-item-copy"><strong>{item.name}</strong><span title={item.originalPath}>{item.originalPath}</span><small>{formatFileSize(item.size)} · {new Date(item.deletedAt).toLocaleString()}{item.album ? ` · 相册，${item.fileCount} 个文件` : item.fileCount > 1 ? ` · ${item.fileCount} 个配套文件` : ""}</small></div>
@@ -74,7 +77,7 @@ export function TrashView({ search, toolbarTarget }: { search: string; toolbarTa
             onClick={() => setPurge({ ids: [item.id], name: item.name })}><Trash2 size={18} /><span>彻底删除</span></button>}
         </div>
       </li>)}</ul>
-    </> : !error && <div className="empty-state"><Trash2 size={30} /><strong>{search ? "没有匹配的回收站项目" : "回收站为空"}</strong><span>移入回收站的图片、视频和相册会显示在这里</span></div>}
+    </> : !error && !skipped && <div className="empty-state"><Trash2 size={30} /><strong>{search ? "没有匹配的回收站项目" : "回收站为空"}</strong><span>移入回收站的图片、视频和相册会显示在这里</span></div>}
     <SelectionBar target={toolbarTarget} count={selected.size} bytes={selectedBytes} label="所选回收站项目操作" busy={manager.busy} progress={manager.progress} onClear={clear}>
       <button type="button" disabled={manager.busy} onClick={() => void apply("restore", [...selected])}><RotateCcw size={18} /><span>恢复所选</span></button>
       {canPurge && <button type="button" className="selection-trash" title="彻底删除所选" aria-label="彻底删除所选" disabled={manager.busy}

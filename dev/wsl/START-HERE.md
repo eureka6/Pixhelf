@@ -33,10 +33,12 @@ source dev/wsl/proxy.sh
 bash dev/wsl/bootstrap-debian.sh
 source "$HOME/.cargo/env"
 source dev/wsl/proxy.sh --check
-cargo xtask dev
+cargo build --release --locked
+mkdir -p .pixhelf-preview/gallery
+./target/release/pixhelf --listen 127.0.0.1:3002 --gallery-dir .pixhelf-preview/gallery --cache-dir .pixhelf-preview/cache
 ```
 
-Windows 浏览器打开 `http://localhost:5173`。首次安装和构建需要下载依赖，之后会复用新机器上的缓存。
+Windows 浏览器打开 `http://localhost:3002`。首次安装和构建需要下载依赖，之后会复用新机器上的缓存。
 
 需要延续 Git 历史时，在源码目录执行以下命令，保留这次解压出来的最新文件：
 
@@ -46,4 +48,4 @@ git fetch /mnt/c/Transfer/pixhelf-history.bundle HEAD
 git reset --mixed FETCH_HEAD
 ```
 
-详细说明、可选浏览器测试与数据迁移范围见 `docs/WSL-DEBIAN.md`。
+详细说明、Release 验收与数据迁移范围见 `docs/WSL-DEBIAN.md`。

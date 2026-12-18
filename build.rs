@@ -5,43 +5,51 @@ mod packing;
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest directory"));
-    let frontend_dir = manifest_dir.join("frontend");
     let output_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         embed_media_runtime(&manifest_dir, &output_dir);
     }
 
-    if env::var_os("CARGO_FEATURE_EXTERNAL_FRONTEND").is_some() {
-        // UI edits neither rebuild the backend nor require a frontend toolchain here.
-        println!("cargo:rustc-env=PIXHELF_ASSET_VERSION=external");
-        return;
-    }
-
     for path in [
+        "build.rs",
+        "packaging/assets.rs",
         "frontend/index.html",
         "frontend/package.json",
         "frontend/package-lock.json",
         "frontend/vite.config.ts",
+        "frontend/tsconfig.json",
         "frontend/tsconfig.app.json",
         "frontend/scripts",
         "frontend/libmedia-assets.json",
-        "shared",
         "frontend/bridge",
         "frontend/src",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
-    println!("cargo:rerun-if-env-changed=PIXHELF_SKIP_FRONTEND_BUILD");
+    // Keep each Cargo build's embedded files isolated from other targets and stale bundles.
+    let frontend_dir = output_dir.join("frontend");
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let status = Command::new(npm)
+        .current_dir(manifest_dir.join("frontend"))
+        .args(["run", "build", "--", "--outDir"])
+        .arg(&frontend_dir)
+        .status()
+        .expect("run npm to build embedded assets");
+    assert!(status.success(), "failed to build embedded assets");
 
-    if env::var_os("PIXHELF_SKIP_FRONTEND_BUILD").is_none() {
-        pixhelf_build::frontend::build(&manifest_dir, &Default::default())
-            .unwrap_or_else(|error| panic!("frontend build failed: {error:#}"));
-    } else {
-        println!("cargo:rerun-if-changed=frontend/dist");
+    let assets_dir = frontend_dir.join("assets");
+    let mut assets = Vec::new();
+    for entry in walkdir::WalkDir::new(&assets_dir) {
+        let entry = entry.expect("read frontend assets");
+        assert!(
+            !entry.file_type().is_symlink(),
+            "symlink in frontend assets"
+        );
+        if entry.file_type().is_file() {
+            assets.push(entry.into_path());
+        }
     }
-
-    let assets_dir = frontend_dir.join("dist/assets");
-    let assets = pixhelf_build::files::collect(&assets_dir).expect("read frontend assets");
+    assets.sort();
     let packed_dir = output_dir.join("frontend-packed");
     let (groups, compressed) =
         packing::pack_assets(&manifest_dir, &assets_dir, &assets, &packed_dir);
@@ -120,9 +128,7 @@ fn main() {
 }
 
 fn embed_media_runtime(manifest_dir: &std::path::Path, output_dir: &std::path::Path) {
-    for path in ["packaging/build-media-runtime.sh", "packaging/assets.rs"] {
-        println!("cargo:rerun-if-changed={path}");
-    }
+    println!("cargo:rerun-if-changed=packaging/build-media-runtime.sh");
     for name in [
         "PIXHELF_MEDIA_CC",
         "PIXHELF_MEDIA_STRIP",
@@ -145,8 +151,7 @@ fn embed_media_runtime(manifest_dir: &std::path::Path, output_dir: &std::path::P
 
 fn asset_version(frontend_dir: &std::path::Path, assets: &[PathBuf]) -> String {
     let mut hash = 0xcbf29ce484222325u64;
-    for path in std::iter::once(frontend_dir.join("dist/index.html")).chain(assets.iter().cloned())
-    {
+    for path in std::iter::once(frontend_dir.join("index.html")).chain(assets.iter().cloned()) {
         let relative = path
             .strip_prefix(frontend_dir)
             .unwrap()

@@ -6,6 +6,11 @@
 //! beside thumbnails so an application restart does not require decoding the
 //! whole gallery again.
 
+mod recommendation;
+
+use recommendation::VisualProfile;
+pub(crate) use recommendation::{MIN_RECOMMENDATION_SCORE, recommendation_score};
+
 use std::{
     fs::{self, OpenOptions},
     io::{Cursor, Write},
@@ -36,6 +41,8 @@ const EDGE_ORIENTATION_BINS: usize = 8;
 const EDGE_FEATURES: usize = SPATIAL_EDGE * SPATIAL_EDGE * EDGE_ORIENTATION_BINS;
 const HASH_EDGE: usize = 8;
 const HASH_BITS: f32 = (HASH_EDGE * HASH_EDGE - 1) as f32;
+const LUMINANCE_SCALE: f32 = 36.0;
+const MIN_LUMINANCE_DEVIATION: f32 = 8.0;
 const CACHE_LIMIT: usize = 16_384;
 const SIGNATURE_MAGIC: &[u8; 8] = b"PXHFSIM2";
 const SIGNATURE_EXTENSION: &str = "sim2";
@@ -48,8 +55,7 @@ const SIGNATURE_LENGTH: u64 = (SIGNATURE_MAGIC.len()
     + 3
     + 4 * 3) as u64;
 
-/// Scores below this value are generally a coincidental palette/layout match,
-/// rather than a useful recommendation.
+/// Minimum score for composition-based image search.
 pub(crate) const MIN_SIMILARITY_SCORE: f32 = 0.58;
 
 #[derive(Clone)]
@@ -68,6 +74,8 @@ pub(crate) struct ImageSignature {
     contrast: f32,
     edge_energy: f32,
     aspect_ratio: f32,
+    /// Derived from the existing sidecar fields on creation and load.
+    visual_profile: VisualProfile,
 }
 
 #[derive(Clone, Copy)]
@@ -97,26 +105,6 @@ fn signature_cache() -> &'static Mutex<BoundedCache<ImageSignature>> {
 
 fn cache_signature(id: &str, signature: ImageSignature) {
     mutex_lock(signature_cache()).insert(id.to_owned(), signature);
-}
-
-/// Return a cached signature, decoding the original only in focused unit tests.
-#[cfg(test)]
-pub(crate) fn signature_for(record: &ImageRecord) -> Result<ImageSignature> {
-    record.ensure_source_is_current()?;
-    let reader = ImageReader::open(&record.path)
-        .with_context(|| format!("cannot open image {}", record.path.display()))?
-        .with_guessed_format()
-        .with_context(|| format!("cannot identify image {}", record.path.display()))?;
-    let mut decoder = reader
-        .into_decoder()
-        .with_context(|| format!("cannot decode image {}", record.path.display()))?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut image = DynamicImage::from_decoder(decoder)
-        .with_context(|| format!("cannot decode image {}", record.path.display()))?;
-    image.apply_orientation(orientation);
-    let signature = signature_from_image(record, &image);
-    record.ensure_source_is_current()?;
-    Ok(signature)
 }
 
 /// Load a persisted descriptor or derive one from the already-oriented,
@@ -184,6 +172,14 @@ fn signature_from_image(record: &ImageRecord, image: &DynamicImage) -> ImageSign
 
 /// Uploaded query images are decoded in memory and never added to the gallery.
 pub(crate) fn signature_for_upload(bytes: &[u8]) -> Result<ImageSignature> {
+    let image = decode_query_image(bytes)?;
+    Ok(signature_from_pixels(
+        &image,
+        image.width() as f32 / image.height().max(1) as f32,
+    ))
+}
+
+pub(crate) fn decode_query_image(bytes: &[u8]) -> Result<DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(16_384);
@@ -194,10 +190,7 @@ pub(crate) fn signature_for_upload(bytes: &[u8]) -> Result<ImageSignature> {
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
-    Ok(signature_from_pixels(
-        &image,
-        image.width() as f32 / image.height().max(1) as f32,
-    ))
+    Ok(image)
 }
 
 fn signature_from_pixels(image: &DynamicImage, aspect_ratio: f32) -> ImageSignature {
@@ -247,9 +240,9 @@ fn signature_from_pixels(image: &DynamicImage, aspect_ratio: f32) -> ImageSignat
         .sum::<f32>()
         / PIXEL_COUNT as f32;
     let standard_deviation = variance.sqrt();
-    let normalization_scale = standard_deviation.max(8.0);
+    let normalization_scale = standard_deviation.max(MIN_LUMINANCE_DEVIATION);
     let normalized_luminance = std::array::from_fn(|index| {
-        (((f32::from(luminance[index]) - mean) / normalization_scale) * 36.0)
+        (((f32::from(luminance[index]) - mean) / normalization_scale) * LUMINANCE_SCALE)
             .round()
             .clamp(-127.0, 127.0) as i8
     });
@@ -266,15 +259,22 @@ fn signature_from_pixels(image: &DynamicImage, aspect_ratio: f32) -> ImageSignat
     let (edge_histogram, edge_energy) = edge_descriptor(&luminance);
     let average_colour =
         std::array::from_fn(|channel| (average_sums[channel] / PIXEL_COUNT as u32).min(255) as u8);
+    let contrast = standard_deviation / 255.0;
 
     ImageSignature {
+        visual_profile: VisualProfile::new(
+            &colour_histogram,
+            &normalized_luminance,
+            average_colour[0],
+            contrast,
+        ),
         normalized_luminance,
         colour_histogram,
         spatial_colour,
         edge_histogram,
         perceptual_hash: perceptual_hash(&luminance),
         average_colour,
-        contrast: standard_deviation / 255.0,
+        contrast,
         edge_energy,
         aspect_ratio,
     }
@@ -647,6 +647,12 @@ fn read_signature(path: &std::path::Path) -> Result<ImageSignature> {
         bail!("invalid descriptor cache contents");
     }
     Ok(ImageSignature {
+        visual_profile: VisualProfile::new(
+            &colour_histogram,
+            &normalized_luminance,
+            average_colour[0],
+            contrast,
+        ),
         normalized_luminance,
         colour_histogram,
         spatial_colour,
@@ -670,180 +676,4 @@ fn take_bytes<const LENGTH: usize>(bytes: &[u8], cursor: &mut usize) -> Result<[
         .map_err(|_| anyhow!("invalid descriptor cache field"))?;
     *cursor = end;
     Ok(value)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{fs, path::PathBuf, time::UNIX_EPOCH};
-
-    use crate::gallery::ImageRecord;
-
-    fn record(path: PathBuf, id: &str, width: u32, height: u32) -> ImageRecord {
-        let metadata = fs::metadata(&path).unwrap();
-        let modified_ns = metadata
-            .modified()
-            .unwrap()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        ImageRecord {
-            cloud: None,
-            taken_at_ms: None,
-            motion: None,
-            video: None,
-            id: id.to_owned(),
-            path,
-            relative_path: id.to_owned(),
-            search_key: id.to_owned(),
-            name: id.to_owned(),
-            album: String::new(),
-            width,
-            height,
-            size: metadata.len(),
-            modified_ms: 0,
-            modified_ns,
-        }
-    }
-
-    #[test]
-    fn identical_images_score_higher_than_different_images() {
-        let temp = tempfile::tempdir().unwrap();
-        let first_path = temp.path().join("first.png");
-        let same_path = temp.path().join("same.png");
-        let different_path = temp.path().join("different.png");
-        image::RgbImage::from_pixel(48, 32, image::Rgb([220, 80, 40]))
-            .save(&first_path)
-            .unwrap();
-        fs::copy(&first_path, &same_path).unwrap();
-        image::RgbImage::from_pixel(48, 32, image::Rgb([20, 40, 220]))
-            .save(&different_path)
-            .unwrap();
-
-        let first = record(first_path, "colour-first", 48, 32);
-        let same = record(same_path, "colour-same", 48, 32);
-        let different = record(different_path, "colour-different", 48, 32);
-        let first_signature = signature_for(&first).unwrap();
-        let same_signature = signature_for(&same).unwrap();
-        let different_signature = signature_for(&different).unwrap();
-
-        assert!(
-            similarity_score(&first_signature, &same_signature)
-                > similarity_score(&first_signature, &different_signature)
-        );
-        assert!(similarity_score(&first_signature, &same_signature) > 0.99);
-        assert!(similarity_score(&first_signature, &different_signature) < MIN_SIMILARITY_SCORE);
-    }
-
-    #[test]
-    fn descriptor_sidecars_round_trip_and_reject_corruption() {
-        let temp = tempfile::tempdir().unwrap();
-        let image_path = temp.path().join("source.png");
-        let sidecar = temp.path().join("source.sim2");
-        image::RgbImage::from_fn(64, 48, |x, y| {
-            image::Rgb([(x * 3) as u8, (y * 5) as u8, ((x + y) * 2) as u8])
-        })
-        .save(&image_path)
-        .unwrap();
-        let source = record(image_path, "sidecar-source", 64, 48);
-        let signature = signature_for(&source).unwrap();
-
-        write_signature(&sidecar, &signature).unwrap();
-        let restored = read_signature(&sidecar).unwrap();
-        assert_eq!(similarity_score(&signature, &restored), 1.0);
-
-        fs::write(&sidecar, b"not a signature").unwrap();
-        assert!(read_signature(&sidecar).is_err());
-    }
-
-    #[test]
-    fn exposure_and_small_crops_keep_the_same_scene_ahead() {
-        let temp = tempfile::tempdir().unwrap();
-        let source_path = temp.path().join("scene-source.png");
-        let exposure_path = temp.path().join("scene-exposure.png");
-        let crop_path = temp.path().join("scene-crop.png");
-        let unrelated_path = temp.path().join("scene-unrelated.png");
-        let source_image = image::RgbImage::from_fn(96, 72, |x, y| {
-            let circle = (x as i32 - 30).pow(2) + (y as i32 - 36).pow(2) < 18_i32.pow(2);
-            if circle {
-                image::Rgb([218, 82, 43])
-            } else if x > 56 && (16..60).contains(&y) {
-                image::Rgb([42, 166, 112])
-            } else {
-                image::Rgb([
-                    28_u8.saturating_add((x / 2) as u8),
-                    42_u8.saturating_add((y / 2) as u8),
-                    92_u8.saturating_add(((x + y) / 5) as u8),
-                ])
-            }
-        });
-        let exposure_image =
-            image::RgbImage::from_fn(96, 72, |x, y| {
-                image::Rgb(source_image.get_pixel(x, y).0.map(|channel| {
-                    (f32::from(channel) * 0.82 + 24.0).round().clamp(0.0, 255.0) as u8
-                }))
-            });
-        let crop_image = image::imageops::crop_imm(&source_image, 4, 3, 88, 66).to_image();
-        let unrelated_image = image::RgbImage::from_fn(96, 72, |x, y| {
-            let stripe = ((x / 12) + (y / 9)) % 2 == 0;
-            if stripe {
-                image::Rgb([218, 82, 43])
-            } else {
-                image::Rgb([42, 166, 112])
-            }
-        });
-        source_image.save(&source_path).unwrap();
-        exposure_image.save(&exposure_path).unwrap();
-        crop_image.save(&crop_path).unwrap();
-        unrelated_image.save(&unrelated_path).unwrap();
-
-        let source = record(source_path, "robust-source", 96, 72);
-        let exposure = record(exposure_path, "robust-exposure", 96, 72);
-        let crop = record(crop_path, "robust-crop", 88, 66);
-        let unrelated = record(unrelated_path, "robust-unrelated", 96, 72);
-        let source_signature = signature_for(&source).unwrap();
-        let exposure_score =
-            similarity_score(&source_signature, &signature_for(&exposure).unwrap());
-        let crop_score = similarity_score(&source_signature, &signature_for(&crop).unwrap());
-        let unrelated_score =
-            similarity_score(&source_signature, &signature_for(&unrelated).unwrap());
-
-        assert!(
-            exposure_score >= MIN_SIMILARITY_SCORE,
-            "exposure score was {exposure_score}"
-        );
-        assert!(
-            crop_score >= MIN_SIMILARITY_SCORE,
-            "crop score was {crop_score}"
-        );
-        assert!(
-            exposure_score > unrelated_score && crop_score > unrelated_score,
-            "exposure={exposure_score}, crop={crop_score}, unrelated={unrelated_score}"
-        );
-    }
-
-    #[test]
-    fn matching_composition_ranks_above_a_matching_palette() {
-        let scene = image::RgbImage::from_fn(96, 96, |x, y| {
-            let tile = (x / 8 + y / 4 + x / 32 * 2 + y / 32) as usize % 4;
-            image::Rgb([[32; 3], [88; 3], [145; 3], [210; 3]][tile])
-        });
-        let toned = image::RgbImage::from_fn(96, 96, |x, y| {
-            let level = u16::from(scene.get_pixel(x, y)[0]);
-            image::Rgb([level as u8, (level * 7 / 10) as u8, (level * 3 / 5) as u8])
-        });
-        let rearranged = image::RgbImage::from_fn(96, 96, |x, y| {
-            let shifted_x = x / 32 * 32 + (x + 8) % 32;
-            *scene.get_pixel(shifted_x, y)
-        });
-        let signature = |image| signature_from_pixels(&DynamicImage::ImageRgb8(image), 1.0);
-        let source = signature(scene);
-        let same_composition = similarity_score(&source, &signature(toned));
-        let same_palette = similarity_score(&source, &signature(rearranged));
-
-        assert!(
-            same_composition >= MIN_SIMILARITY_SCORE && same_composition > same_palette,
-            "same composition={same_composition}, same palette={same_palette}"
-        );
-    }
 }

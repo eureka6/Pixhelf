@@ -88,6 +88,9 @@ pub(super) async fn prepare(
             cloud_records.insert(id.clone());
         }
     }
+    // Only snapshot selection under the management lock. Remote transfers and
+    // ZIP construction can take minutes; check local sources again when opening.
+    drop(updates);
     let mut cloud_files = HashMap::new();
     let mut tasks = tokio::task::JoinSet::new();
     for id in cloud_records {
@@ -113,7 +116,6 @@ pub(super) async fn prepare(
         cloud_files.insert(id, file.map_err(anyhow::Error::from)?);
     }
     let archive = tokio::task::spawn_blocking(move || -> Result<_> {
-        let _updates = updates;
         let cloud_source = |record: &crate::gallery::ImageRecord| -> Result<_> {
             Ok((
                 record.relative_path.clone(),
@@ -177,12 +179,25 @@ pub(super) async fn prepare(
                 if !added.insert(name.clone()) {
                     continue;
                 }
+                if path.starts_with(&index.root) {
+                    ensure!(
+                        files::gallery_path(&index.root, &name, false)? == path,
+                        "下载来源已变化"
+                    );
+                }
                 if path.is_dir() {
                     zip.add_directory(format!("{name}/"), SimpleFileOptions::default())?;
                     continue;
                 }
-                let mut input = File::open(path)?;
+                let expected = std::fs::symlink_metadata(&path)?;
+                let mut input = File::open(&path)?;
                 let before = input.metadata()?;
+                ensure!(
+                    expected.is_file()
+                        && expected.len() == before.len()
+                        && expected.modified()? == before.modified()?,
+                    "下载来源已变化"
+                );
                 let options = SimpleFileOptions::default()
                     .compression_method(CompressionMethod::Stored)
                     .large_file(before.len() >= u32::MAX.into());

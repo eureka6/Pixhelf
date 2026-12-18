@@ -1,17 +1,6 @@
-import { constrainedNetwork } from "./networkPolicy";
+import { galleryLookahead } from "./networkPolicy";
 
 export type ThumbnailPriority = "high" | "low" | "auto";
-
-// A distant server needs more lead time for small thumbnails. Keep this
-// separate from the policy that suppresses speculative multi-megabyte originals.
-export function galleryThumbnailLookahead(): number {
-  return Math.round(Math.min(2400, Math.max(1000, window.innerHeight * (constrainedNetwork() ? 2 : 1.5))));
-}
-
-export function galleryPageLookahead(): number {
-  // Pagination and the thumbnails it discovers are two sequential requests.
-  return galleryThumbnailLookahead() + Math.max(800, window.innerHeight);
-}
 
 const pending = new Map<Element, (priority: ThumbnailPriority) => void>();
 let nearby: IntersectionObserver | undefined;
@@ -29,7 +18,7 @@ function observeNearby() {
     for (const entry of entries) {
       if (entry.isIntersecting) pending.get(entry.target)?.(onScreen(entry.boundingClientRect) ? "high" : "low");
     }
-  }, { rootMargin: `${galleryThumbnailLookahead()}px 0px` });
+  }, { rootMargin: `${galleryLookahead(window.innerHeight).thumbnails}px 0px` });
   for (const element of pending.keys()) nearby.observe(element);
 }
 

@@ -262,7 +262,6 @@ pub(super) fn restore(root: &Path, entry: &TrashEntry) -> Result<()> {
     }
     fs::create_dir_all(destination.parent().context("无效的恢复位置")?)?;
     move_directory(&source, &destination)?;
-    fs::remove_file(root.join(files::TRASH).join(&entry.id).join("entry.json"))?;
-    fs::remove_dir(root.join(files::TRASH).join(&entry.id))?;
+    files::finish_restore(root, &entry.id);
     Ok(())
 }

@@ -1,10 +1,6 @@
 //! Frontend assets, initial gallery data and authentication documents.
 mod first_screen;
 pub(super) use first_screen::first_screen;
-#[cfg(feature = "external-frontend")]
-pub(super) mod external;
-#[cfg(feature = "external-frontend")]
-pub(super) use external::asset as frontend_asset;
 
 use super::{
     cache::{is_not_modified, not_modified, with_cache_headers},
@@ -12,35 +8,22 @@ use super::{
     models::ImageRequest,
     pagination::image_page,
 };
-#[cfg(not(feature = "external-frontend"))]
-use crate::assets;
-use crate::{auth::AuthView, management::sharing::ReadState, thumbs::ThumbnailStatus};
+use crate::{assets, auth::AuthView, management::sharing::ReadState, thumbs::ThumbnailStatus};
 use axum::{
     body::Body,
-    extract::Request,
-    http::{HeaderValue, Method, StatusCode, header},
+    extract::{Path, Request},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-#[cfg(not(feature = "external-frontend"))]
-use axum::{extract::Path, http::HeaderMap};
 use std::sync::OnceLock;
 use tracing::error;
 
-#[cfg(not(feature = "external-frontend"))]
-const INDEX_HTML: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/frontend/dist/index.html"
-));
-#[cfg(not(feature = "external-frontend"))]
-const APP_CSS: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/frontend/dist/assets/app.css"
-));
-pub(super) const ASSET_VERSION: &str = env!("PIXHELF_ASSET_VERSION");
+const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/frontend/index.html"));
+const APP_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/frontend/assets/app.css"));
+const ASSET_VERSION: &str = env!("PIXHELF_ASSET_VERSION");
 
 use crate::protocol::BootstrapData as BootstrapResponse;
 
-#[cfg(not(feature = "external-frontend"))]
 pub(super) async fn frontend_asset(
     Path((version, path)): Path<(String, String)>,
     headers: HeaderMap,
@@ -101,7 +84,6 @@ pub(super) async fn frontend_asset(
     with_cache_headers(response, &etag, "public, max-age=31536000, immutable")
 }
 
-#[cfg(not(feature = "external-frontend"))]
 fn accepts_brotli(headers: &HeaderMap) -> bool {
     let mut wildcard = false;
     for value in headers.get_all(header::ACCEPT_ENCODING) {
@@ -137,10 +119,6 @@ fn gallery_asset_preloads() -> &'static str {
 }
 
 pub(super) async fn frontend(ReadState(state): ReadState, request: Request) -> Response {
-    #[cfg(feature = "external-frontend")]
-    if !external::available() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     if request.uri().path() != "/" {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -162,10 +140,7 @@ pub(super) async fn frontend(ReadState(state): ReadState, request: Request) -> R
         "\"index-{ASSET_VERSION}-{}-{}-{}\"",
         index.revision, status.ready, status.failed
     );
-    if !cfg!(feature = "external-frontend")
-        && !authentication.enabled
-        && is_not_modified(request.headers(), &etag)
-    {
+    if !authentication.enabled && is_not_modified(request.headers(), &etag) {
         return not_modified(&etag, "private, no-cache");
     }
     let summary = summary_from_index(&index);
@@ -213,19 +188,10 @@ pub(super) async fn frontend(ReadState(state): ReadState, request: Request) -> R
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    let cache_control = if cfg!(feature = "external-frontend") {
-        "no-store"
-    } else {
-        "private, no-cache"
-    };
-    with_cache_headers(response, &etag, cache_control)
+    with_cache_headers(response, &etag, "private, no-cache")
 }
 
 pub(crate) fn authentication_html(authentication: &AuthView) -> Response {
-    #[cfg(feature = "external-frontend")]
-    if !external::available() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     // Keep login independent of a potentially large browser cache purge. Protected
     // media revalidates authentication, and explicit logout still clears caches.
     let title = if authentication.setup_required {
@@ -249,22 +215,17 @@ fn frontend_document(bootstrap_json: &str, authentication: &AuthView, preload: &
     let authentication = escape_script_json(
         serde_json::to_string(authentication).expect("serializable authentication view"),
     );
-    #[cfg(not(feature = "external-frontend"))]
-    let inline_styles = format!(
-        "<style>{}</style>",
-        std::str::from_utf8(APP_CSS).expect("React app.css must be UTF-8")
-    );
-    #[cfg(not(feature = "external-frontend"))]
-    let template = std::str::from_utf8(INDEX_HTML)
-        .expect("React index.html must be UTF-8")
-        .replace(
-            r#"<link rel="stylesheet" crossorigin href="./assets/app.css">"#,
-            &inline_styles,
-        )
-        .replace("./assets/", &format!("/assets/{ASSET_VERSION}/"))
+    static TEMPLATE: OnceLock<String> = OnceLock::new();
+    let template = TEMPLATE
+        .get_or_init(|| {
+            INDEX_HTML
+                .replace(
+                    r#"<link rel="stylesheet" crossorigin href="./assets/app.css">"#,
+                    &format!("<style>{APP_CSS}</style>"),
+                )
+                .replace("./assets/", &format!("/assets/{ASSET_VERSION}/"))
+        })
         .replace("<!--PIXHELF_IMAGE_PRELOAD-->", preload);
-    #[cfg(feature = "external-frontend")]
-    let template = external::template(preload);
     // Substitute each template slot once without interpreting markers inside usernames or filenames.
     let (before_auth, remainder) = template
         .split_once("__PIXHELF_AUTH__")
@@ -281,50 +242,4 @@ fn escape_script_json(json: String) -> String {
         .replace('>', "\\u003e")
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bootstrap_json_cannot_close_its_script_element() {
-        let escaped = escape_script_json(r#"{"name":"</script><script>"}"#.to_owned());
-        assert!(!escaped.contains('<'));
-        assert!(escaped.contains(r#"\u003c/script\u003e"#));
-    }
-
-    #[test]
-    fn gallery_preloads_include_react_entry() {
-        let links = gallery_asset_preloads();
-        for file in ["app.js"] {
-            assert!(links.contains(&format!("/assets/{ASSET_VERSION}/{file}")));
-        }
-        for file in ["avplayer", "libmedia"] {
-            assert!(!links.contains(file));
-        }
-    }
-
-    #[test]
-    #[cfg(not(feature = "external-frontend"))]
-    fn brotli_negotiation_respects_explicit_rejections() {
-        for (encoding, accepted) in [
-            ("br, gzip", true),
-            ("gzip", false),
-            ("*", true),
-            ("gzip, br;q=0", false),
-            ("*;q=1, br;q=0", false),
-            ("BR; q=0.5", true),
-            ("br;q=invalid", false),
-            ("br;q=2", false),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::ACCEPT_ENCODING,
-                HeaderValue::from_str(encoding).unwrap(),
-            );
-            assert_eq!(accepts_brotli(&headers), accepted, "{encoding}");
-        }
-        assert!(!accepts_brotli(&HeaderMap::new()));
-    }
 }

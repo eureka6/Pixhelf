@@ -55,7 +55,7 @@ export function HomeHeader({
           }}>
             {!authentication.guest && <>
               <button type="button" role="menuitem" aria-haspopup="dialog" onClick={() => { onMenuOpenChange(false); onUpload(); }}>
-                <Upload size={18} /><span>上传图片</span>
+                <Upload size={18} /><span>上传图片和视频</span>
               </button>
               <button type="button" role="menuitem" aria-haspopup="dialog" onClick={() => { onMenuOpenChange(false); onSettings(); }}>
                 <Settings size={18} /><span>设置</span>
@@ -90,7 +90,7 @@ export function HomeHeader({
           <span className="brand-name">Pixhelf</span>
         </a>
       </div>
-      <div className="topbar-actions" role="toolbar" aria-label="首页工具" inert={hidden} aria-hidden={hidden}>
+      <div className="topbar-actions" role="toolbar" aria-label="首页工具" inert={hidden || navigation.mobileMounted} aria-hidden={hidden || navigation.mobileMounted}>
         {!compact && searchButton}
         {!compact && actionsMenu}
       </div>

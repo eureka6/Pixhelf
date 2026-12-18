@@ -50,7 +50,7 @@ export function useCardInteraction(ref: RefObject<HTMLDivElement | null>, enable
     const fromTouch = (event: MouseEvent) => event instanceof PointerEvent && event.pointerType
       ? event.pointerType !== "mouse" : gallery.dataset.cardInput === "touch";
     const cardAt = (target: EventTarget | null) => {
-      if (!(target instanceof Element) || target.closest(".photo-card-controls, .photo-card-select, [inert]")) return null;
+      if (!(target instanceof Element) || target.closest(".photo-card-controls, .photo-card-select, .viewer-cover-play, [inert]")) return null;
       // The viewer's edge controls own their hold gesture; image menus belong to the image.
       const card = target.closest<HTMLElement>(CARD_SELECTOR);
       if (card?.matches(".video-viewer-stage") && target.closest("button, a, input, .video-controls-region")

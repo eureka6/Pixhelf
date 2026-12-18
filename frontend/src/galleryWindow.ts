@@ -1,6 +1,6 @@
 import type { RefObject } from "react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { galleryThumbnailLookahead } from "./galleryLoading";
+import { galleryLookahead } from "./networkPolicy";
 import { visualViewportBounds, type GalleryViewportAnchor } from "./galleryViewport";
 import type { JustifiedItem } from "./justified";
 import type { GalleryImage } from "./types";
@@ -36,7 +36,7 @@ export function useGalleryWindow(
   const viewport = useRef({ top: 0, bottom: window.innerHeight });
   const [, refresh] = useState(0);
   const byId = useMemo(() => new Map(items.map(item => [item.image.id, item])), [items]);
-  const overscan = galleryThumbnailLookahead();
+  const overscan = galleryLookahead(window.innerHeight).rows;
   const resizedAnchor = anchor && byId.get(anchor.imageId);
   const navigationTarget = navigationIndex === undefined ? undefined : items[navigationIndex];
   const height = resizedAnchor ? visualViewportBounds().height : 0;
@@ -62,7 +62,7 @@ export function useGalleryWindow(
       const bounds = gallery.getBoundingClientRect();
       const visual = visualViewportBounds();
       viewport.current = { top: visual.top - bounds.top, bottom: visual.bottom - bounds.top };
-      const lookahead = galleryThumbnailLookahead();
+      const lookahead = galleryLookahead(window.innerHeight).rows;
       const next = galleryItemRange(items, viewport.current.top - lookahead, viewport.current.bottom + lookahead);
       const nextFocused = focusedImageId(gallery);
       if (next.start !== rangeRef.current.start || next.end !== rangeRef.current.end || nextFocused !== focusedIdRef.current) {

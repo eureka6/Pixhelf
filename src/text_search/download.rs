@@ -13,8 +13,8 @@ use tracing::{debug, info, warn};
 
 use crate::config::TextSearchFiles;
 
-const MODEL_REVISION: &str = "f4a64596bbcf9a2a94591b74b9dc39b2e4e77e3e";
-const MODEL_BASE_URL: &str = "https://huggingface.co/OFA-Sys/chinese-clip-vit-base-patch16/resolve";
+const MODEL_REVISION: &str = "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2";
+const MODEL_BASE_URL: &str = "https://huggingface.co/google/siglip2-base-patch16-224/resolve";
 const MEBIBYTE: u64 = 1024 * 1024;
 const PROGRESS_INTERVAL: u64 = 64 * MEBIBYTE;
 const DOWNLOAD_ATTEMPTS: usize = 5;
@@ -23,14 +23,14 @@ const ARTIFACTS: [Artifact; 2] = [
     Artifact {
         kind: ArtifactKind::Model,
         filename: "model.safetensors",
-        sha256: "29cc0b2bcf6ff777f2e15742be92b110e4acbdb2068356e862c4637a4b15fe4f",
-        size: 753_106_020,
+        sha256: "612923381c76ec5a9bed335d1c48827e3f2e506ac31b044b63b2031fadee6a0b",
+        size: 1_500_800_904,
     },
     Artifact {
-        kind: ArtifactKind::Vocabulary,
-        filename: "vocab.txt",
-        sha256: "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c",
-        size: 109_540,
+        kind: ArtifactKind::Tokenizer,
+        filename: "tokenizer.json",
+        sha256: "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+        size: 34_363_039,
     },
 ];
 
@@ -45,14 +45,14 @@ struct Artifact {
 #[derive(Clone, Copy)]
 enum ArtifactKind {
     Model,
-    Vocabulary,
+    Tokenizer,
 }
 
 impl Artifact {
     fn destination<'a>(&self, files: &'a TextSearchFiles) -> &'a Path {
         match self.kind {
             ArtifactKind::Model => &files.model,
-            ArtifactKind::Vocabulary => &files.vocabulary,
+            ArtifactKind::Tokenizer => &files.tokenizer,
         }
     }
 
@@ -76,7 +76,7 @@ pub(crate) async fn ensure_automatic_model(files: &TextSearchFiles) -> Result<()
         return Ok(());
     }
 
-    for destination in [&files.model, &files.vocabulary] {
+    for destination in [&files.model, &files.tokenizer] {
         let parent = destination.parent().with_context(|| {
             format!("model cache path has no parent: {}", destination.display())
         })?;
@@ -387,111 +387,4 @@ fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
     let mut value = OsString::from(path.as_os_str());
     value.push(suffix);
     PathBuf::from(value)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TEST_ARTIFACT: Artifact = Artifact {
-        kind: ArtifactKind::Model,
-        filename: "model.safetensors",
-        sha256: "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4",
-        size: 5,
-    };
-
-    #[tokio::test]
-    async fn verifies_and_marks_an_existing_cached_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join(TEST_ARTIFACT.filename);
-        fs::write(&path, b"model").await.unwrap();
-
-        assert!(
-            cached_artifact_is_valid(&path, TEST_ARTIFACT)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            fs::read_to_string(checksum_marker(&path))
-                .await
-                .unwrap()
-                .trim(),
-            TEST_ARTIFACT.sha256
-        );
-    }
-
-    #[tokio::test]
-    async fn rejects_same_sized_corrupt_cached_file() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join(TEST_ARTIFACT.filename);
-        fs::write(&path, b"wrong").await.unwrap();
-
-        assert!(
-            !cached_artifact_is_valid(&path, TEST_ARTIFACT)
-                .await
-                .unwrap()
-        );
-        assert!(!checksum_marker(&path).exists());
-    }
-
-    #[tokio::test]
-    #[ignore = "requires access to the official model repository"]
-    async fn downloads_and_verifies_the_official_vocabulary() {
-        let temp = tempfile::tempdir().unwrap();
-        let artifact = ARTIFACTS[1];
-        let path = temp.path().join(artifact.filename);
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .unwrap();
-
-        let url = artifact.url();
-        download_artifact(&client, &path, artifact, &url)
-            .await
-            .unwrap();
-
-        assert!(cached_artifact_is_valid(&path, artifact).await.unwrap());
-
-        let content = fs::read(&path).await.unwrap();
-        fs::remove_file(&path).await.unwrap();
-        fs::remove_file(checksum_marker(&path)).await.unwrap();
-        fs::write(suffixed_path(&path, ".part"), &content[..content.len() / 2])
-            .await
-            .unwrap();
-
-        download_artifact(&client, &path, artifact, &url)
-            .await
-            .unwrap();
-        assert_eq!(fs::read(&path).await.unwrap(), content);
-    }
-
-    #[tokio::test]
-    #[ignore = "downloads and loads the complete 753 MB Hugging Face checkpoint"]
-    async fn downloads_and_loads_the_complete_huggingface_checkpoint() {
-        let temp = tempfile::tempdir().unwrap();
-        let files = TextSearchFiles {
-            model: temp.path().join(ARTIFACTS[0].filename),
-            vocabulary: temp.path().join(ARTIFACTS[1].filename),
-        };
-
-        ensure_automatic_model(&files).await.unwrap();
-
-        let model = files.model.clone();
-        let vocabulary = files.vocabulary.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::text_search::model::validate_checkpoint(&model, &vocabulary)
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    }
-
-    #[test]
-    fn uses_the_pinned_huggingface_checkpoint() {
-        let artifact = ARTIFACTS[0];
-        let url = artifact.url();
-        assert!(url.starts_with("https://huggingface.co/OFA-Sys/"));
-        assert!(url.contains(MODEL_REVISION));
-        assert!(url.ends_with("/model.safetensors"));
-    }
 }

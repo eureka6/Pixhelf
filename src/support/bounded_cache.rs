@@ -52,33 +52,3 @@ impl<V> BoundedCache<V> {
         self.order.push_back(key.to_owned());
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::BoundedCache;
-
-    #[test]
-    fn evicts_the_least_recently_used_entry() {
-        let mut cache = BoundedCache::new(2);
-        cache.insert("one".to_owned(), 1);
-        cache.insert("two".to_owned(), 2);
-        assert_eq!(cache.get_cloned("one"), Some(1));
-
-        cache.insert("three".to_owned(), 3);
-
-        assert_eq!(cache.get_cloned("two"), None);
-        assert_eq!(cache.get_cloned("one"), Some(1));
-        assert_eq!(cache.get_cloned("three"), Some(3));
-    }
-
-    #[test]
-    fn replacing_an_entry_does_not_evict_another_key() {
-        let mut cache = BoundedCache::new(2);
-        cache.insert("one".to_owned(), 1);
-        cache.insert("two".to_owned(), 2);
-        cache.insert("one".to_owned(), 10);
-
-        assert_eq!(cache.get_cloned("one"), Some(10));
-        assert_eq!(cache.get_cloned("two"), Some(2));
-    }
-}

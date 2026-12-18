@@ -29,11 +29,10 @@ export function isGalleryImage(value: unknown): value is GalleryImage {
   return isObject(value)
     && typeof value.id === "string"
     && typeof value.name === "string"
+    && (value.companionName === undefined || typeof value.companionName === "string")
     && (value.motion === undefined || typeof value.motion === "string")
     && (value.date === undefined || (typeof value.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.date)))
     && (value.video === undefined || isVideoMetadata(value.video))
-    && (value.playback === undefined || typeof value.playback === "string")
-    && (value.preview === undefined || typeof value.preview === "string")
     && (value.display === undefined || typeof value.display === "string")
     && (value.cloud === undefined || typeof value.cloud === "boolean")
     && (value.originalSize === undefined || isNonNegativeInteger(value.originalSize))
@@ -60,6 +59,7 @@ export function isGallerySummary(value: unknown): value is GallerySummary {
 
 export function isImagesPage(value: unknown): value is ImagesPage {
   return isObject(value)
+    && (value.filenameFallback === undefined || typeof value.filenameFallback === "boolean")
     && Array.isArray(value.items)
     && value.items.every(isGalleryImage)
     && isNonNegativeInteger(value.total)
@@ -113,8 +113,6 @@ export function isThumbnailStatus(value: unknown): value is ThumbnailStatus {
     && isNonNegativeInteger(value.failed)
     && typeof value.initialBatchReady === "boolean"
     && typeof value.backgroundComplete === "boolean"
-    && (value.videos === undefined || (isObject(value.videos)
-      && isBackgroundJobStatus(value.videos.playback) && isBackgroundJobStatus(value.videos.preview)))
     && isObject(value.textSearch)
     && typeof value.textSearch.enabled === "boolean"
     && isBackgroundJobStatus(value.textSearch);

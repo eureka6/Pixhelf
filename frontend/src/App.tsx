@@ -16,7 +16,7 @@ import { useViewerSimilarSearch } from "./app/useViewerSimilarSearch";
 import { useViewerReturn } from "./app/useViewerReturn";
 import { errorMessage } from "./app/errors";
 import { useVisualViewport } from "./hooks/useVisualViewport";
-import { galleryPageLookahead } from "./galleryLoading";
+import { galleryLookahead } from "./networkPolicy";
 import { UploadDialog } from "./UploadDialog";
 import { SettingsDialog } from "./SettingsDialog";
 import {
@@ -76,6 +76,7 @@ import {
 import { useViewerAssetLifecycle } from "./useViewerAssetLifecycle";
 import { stopMediaPreview } from "./MediaPreview";
 import { galleryHistoryState, readViewerHistoryEntry, viewerHistoryState, type SimilarImagePageState, type ViewerBranch, type ViewerHistoryEntry } from "./viewerHistory";
+import { useVideoPanelHistory } from "./app/useVideoPanelHistory";
 
 import { createGalleryHistoryKey, galleryHistoryUrl, readGalleryHistory, restoreImageSearchSource, storeImageSearchSource, withGalleryHistory, type GalleryHistoryEntry } from "./galleryHistory";
 
@@ -127,7 +128,7 @@ function App() {
     debouncedSearch, textSearchReady, textSearchMode, loadMoreLibrary, loadPreviousLibrary, jumpToOffset,
     reloadToken, reloadGallery, resetLibrary,
   } = useGalleryData(search, imageFilters, exploreSeed, !browsingImageSearch && !viewingAlbums && !viewingTrash && !privateSection,
-    savedPosition?.anchor ? { offset: Math.max(0, savedPosition.offset - 60), limit: 120 } : undefined, albumPath, viewingFavorites ? "favorites" : "library");
+    savedPosition?.anchor ? { offset: Math.max(0, savedPosition.offset - 60), limit: 120 } : undefined, albumPath, viewingFavorites ? "favorites" : "library", setRestorePosition);
   const favoriteAlbums = useMemo(() => summary?.albums.filter(album => manager.favoriteAlbums.has(album.path)) ?? [], [summary?.albums, manager.favoriteAlbums]);
   const timelineEnabled = !browsingImageSearch && !viewingAlbums && !viewingFavorites && !viewingTrash && !search.trim() && imageFilters.sort === "timeline";
   const { timeline, error: timelineError, retry: retryTimeline } = useGalleryTimeline(timelineEnabled, imageFilters, summary?.revision, albumPath);
@@ -192,7 +193,9 @@ function App() {
   }, []);
   const { similarPage, similarLoading, similarLoadingMore, similarError,
     resetSimilarSearch, restoreSimilarSearch, searchSimilar, searchVideoFrame, loadMoreSimilar,
-  } = useViewerSimilarSearch(Boolean(status?.backgroundComplete));
+  } = useViewerSimilarSearch(Boolean(
+    status?.backgroundComplete && (!status.textSearch.enabled || status.textSearch.backgroundComplete),
+  ), summary?.revision);
   const { viewerReturnRequest, viewerAnchorRef, beginViewerReturn, cancelViewerReturn } = useViewerReturn(viewerImageId);
   const navigation = useSidebarNavigation(Boolean(searchOpen || menuOpen || uploadOpen || viewerImageId
     || viewerReturnRequest || settingsOpen || infoImage));
@@ -201,6 +204,10 @@ function App() {
     || uploadQueue.pending), querySource);
   const filterLabels = imageFilterLabels(imageFilters, textSearchReady ? search : "", categories);
   const viewerImageIdRef = useRef<string | null>(null);
+  const [videoPlayerOpen, setVideoPlayerOpen] = useState(false);
+  const videoPlayerEntryRef = useRef<ViewerHistoryEntry | null>(null);
+  const slideshowAfterPlayerRef = useRef(false);
+  const { videoPanel, changeVideoPanel, closeVideoPanel, restoreVideoPanel } = useVideoPanelHistory(viewerImageIdRef);
   const viewerHistoryActiveRef = useRef(false);
   const viewerHistoryClosingRef = useRef(false);
   const { images, total, nextOffset } = browsingImageSearch ? imageSimilarity : imagePage;
@@ -298,6 +305,9 @@ function App() {
     setMenuOpen(false);
     setInfoImage(null);
     setSlideshowRequest(0);
+    setVideoPlayerOpen(false);
+    videoPlayerEntryRef.current = null;
+    slideshowAfterPlayerRef.current = false;
     viewerImageIdRef.current = null;
     setViewerImageId(null);
     setViewerDiscoveredImages([]);
@@ -370,22 +380,23 @@ function App() {
   useEffect(() => {
     const sentinel = previousSentinelRef.current;
     if (!sentinel || browsingImageSearch || imagePage.offset === 0 || loading || loadingMore || loadingPrevious || error || viewerImageId) return;
+    const lookahead = galleryLookahead(window.innerHeight).page;
     let active = true;
     const gallery = sentinel.parentElement?.querySelector<HTMLElement>(".justified-gallery");
     const observer = new IntersectionObserver(([entry]) => {
       // The notification can predate a prepend's anchor correction or a jump.
       // Check the live boundary, just as forward pagination does.
       if (active && entry?.isIntersecting && gallery && Number(gallery.dataset.layoutWidth) > 0
-        && gallery.getBoundingClientRect().height > 0 && sentinel.getBoundingClientRect().bottom >= -240
+        && gallery.getBoundingClientRect().height > 0 && sentinel.getBoundingClientRect().bottom >= -lookahead
         && sentinel.getBoundingClientRect().top <= window.innerHeight) void loadPreviousLibrary();
-    }, { rootMargin: "240px 0px 0px" });
+    }, { rootMargin: `${lookahead}px 0px 0px` });
     observer.observe(sentinel);
     return () => { active = false; observer.disconnect(); };
   }, [browsingImageSearch, imagePage.offset, loading, loadingMore, loadingPrevious, error, viewerImageId, loadPreviousLibrary]);
   useEffect(() => {
     const sentinel = sentinelRef.current;
     if (!sentinel || nextOffset === null || pageLoading || pageLoadingMore || loadingPrevious || pageError || viewerImageId) return;
-    const lookahead = galleryPageLookahead();
+    const lookahead = galleryLookahead(window.innerHeight).page;
     let active = true;
     const gallery = sentinel.parentElement?.querySelector<HTMLElement>(".justified-gallery");
     const ready = () => !gallery || (Number(gallery.dataset.layoutWidth) > 0 && gallery.getBoundingClientRect().height > 0);
@@ -422,16 +433,21 @@ function App() {
   const viewerCanLoadMore = Boolean(viewerImage && (viewerBranch ? viewerBranch.nextOffset !== null : nextOffset !== null));
 
   const recordViewerHistory = useCallback((snapshot: GalleryImage, branch: ViewerBranch | null, replace = false,
-    similarPage: SimilarImagePageState | null = null, returnAnchor: ViewerHistoryEntry["returnAnchor"] = null) => {
+    similarPage: SimilarImagePageState | null = null, returnAnchor: ViewerHistoryEntry["returnAnchor"] = null,
+    keepVideoPlayerOpen = false) => {
     const current = readViewerHistoryEntry(window.history.state);
+    const sameImage = replace && current?.image.id === snapshot.id;
     const entry: ViewerHistoryEntry = { version: 3, image: snapshot, branch,
       depth: branch ? branch.parent.depth + 1 : 1,
       session: current?.session ?? `${Date.now()}-${Math.random()}`, similarPage, returnAnchor,
-      detached: replace ? current?.detached : undefined };
+      detached: replace ? current?.detached : undefined,
+      videoPlayerOpen: keepVideoPlayerOpen || (sameImage ? current.videoPlayerOpen : undefined),
+      videoPanel: sameImage ? current.videoPanel : undefined };
     try {
       writeHistoryState(viewerHistoryState(entry), window.location.href, Boolean(replace && current));
       viewerHistoryActiveRef.current = true;
       viewerHistoryClosingRef.current = false;
+      if (entry.videoPlayerOpen) videoPlayerEntryRef.current = entry;
     } catch {
       viewerHistoryActiveRef.current = false;
     }
@@ -447,7 +463,7 @@ function App() {
     pending?.controller.abort();
     const controller = new AbortController();
     setViewerLoadingMore(true);
-    const options = { offset: branch.nextOffset, limit: SIMILAR_PAGE_SIZE, exclude: branch.source.id };
+    const options = { offset: branch.nextOffset, limit: SIMILAR_PAGE_SIZE, exclude: branch.source.id, mode: branch.mode };
     const job = { images: branch.images, controller, promise: Promise.resolve([] as GalleryImage[]) };
     job.promise = (async () => {
       try {
@@ -476,6 +492,9 @@ function App() {
 
   const closeViewerState = useCallback(() => {
     setSlideshowRequest(0);
+    setVideoPlayerOpen(false);
+    videoPlayerEntryRef.current = null;
+    slideshowAfterPlayerRef.current = false;
     const currentImageId = viewerImageIdRef.current;
     if (!currentImageId) return;
     const hasGallery = Boolean(document.querySelector(".content .justified-gallery"));
@@ -497,20 +516,22 @@ function App() {
     setViewerImageId(null);
   }, [resetSimilarSearch, updateViewerBranch, beginViewerReturn]);
 
-  const restoreViewerFromHistory = useCallback((requested: ViewerHistoryEntry, returning = false) => {
-    setSlideshowRequest(0);
+  const restoreViewerFromHistory = useCallback((requested: ViewerHistoryEntry, returning = false, startSlideshow = false) => {
+    setSlideshowRequest(startSlideshow ? 1 : 0);
     const child = viewerBranchRef.current;
     const currentImageId = viewerImageIdRef.current;
     let entry = requested;
     if (returning && child && currentImageId) {
       const parent = child.parent;
       entry = { ...parent, similarPage: { source: child.source, images: child.images, total: child.total,
-        nextOffset: child.nextOffset, frame: child.frame },
+        nextOffset: child.nextOffset, frame: child.frame, mode: child.mode },
         returnAnchor: parent.returnAnchor ? { ...parent.returnAnchor, imageId: currentImageId } : null };
       try { writeHistoryState(viewerHistoryState(entry), window.location.href, true); } catch { /* Restoring the UI still works. */ }
     }
     beginViewerReturn(entry.returnAnchor ? { ...entry.returnAnchor, parentImageId: entry.image.id } : null, returning);
     const snapshot = entry.image;
+    setVideoPlayerOpen(Boolean(entry.videoPlayerOpen));
+    videoPlayerEntryRef.current = entry.videoPlayerOpen ? entry : null;
     updateViewerBranch(entry.branch);
     viewerLoadJobRef.current?.controller.abort();
     const card = imageCardById(snapshot.id);
@@ -535,6 +556,8 @@ function App() {
     if (action === "details") { setInfoImage(snapshot); return; }
     if (action === "similar") { openSimilarSearch(snapshot); return; }
     setSlideshowRequest(current => action === "slideshow" ? current + 1 : 0);
+    setVideoPlayerOpen(false);
+    videoPlayerEntryRef.current = null;
     if (!viewerImageIdRef.current) {
       saveCurrentGalleryHistory();
       if (!authentication.guest) ensureSelectionHistory();
@@ -552,7 +575,40 @@ function App() {
     setViewerImageId(imageId);
   }, [recordViewerHistory, images, openSimilarSearch, resetSimilarSearch, updateViewerBranch, cancelViewerReturn, saveCurrentGalleryHistory]);
 
+  const openVideoPlayer = useCallback(() => {
+    if (viewerHistoryClosingRef.current || videoPlayerOpen || !viewerImage?.video) return;
+    stopMediaPreview();
+    resetSimilarSearch();
+    cancelViewerReturn();
+    setSlideshowRequest(0);
+    setVideoPlayerOpen(true);
+    const entry = readViewerHistoryEntry(window.history.state);
+    if (!viewerHistoryActiveRef.current || entry?.image.id !== viewerImage.id) return;
+    try {
+      const playerEntry = { ...entry, videoPlayerOpen: true, similarPage: null, returnAnchor: null };
+      writeHistoryState(viewerHistoryState(playerEntry), window.location.href);
+      videoPlayerEntryRef.current = playerEntry;
+    } catch { /* The player can still be closed locally. */ }
+  }, [cancelViewerReturn, resetSimilarSearch, videoPlayerOpen, viewerImage]);
+
+  const closeVideoPlayer = useCallback((startSlideshow = false) => {
+    if (!videoPlayerOpen) return false;
+    if (viewerHistoryClosingRef.current) return true;
+    const entry = readViewerHistoryEntry(window.history.state);
+    if (videoPlayerEntryRef.current && entry?.videoPlayerOpen) {
+      slideshowAfterPlayerRef.current = startSlideshow;
+      viewerHistoryClosingRef.current = true;
+      window.history.back();
+    } else {
+      setVideoPlayerOpen(false);
+      if (startSlideshow) setSlideshowRequest(1);
+    }
+    return true;
+  }, [videoPlayerOpen]);
+
   const closeViewer = useCallback(() => {
+    if (closeVideoPanel()) return;
+    if (closeVideoPlayer()) return;
     setSlideshowRequest(0);
     if (!viewerImageIdRef.current || viewerHistoryClosingRef.current) return;
     const entry = readViewerHistoryEntry(window.history.state);
@@ -571,7 +627,7 @@ function App() {
       viewerHistoryActiveRef.current = false;
       closeViewerState();
     }
-  }, [closeViewerState, restoreViewerFromHistory]);
+  }, [closeVideoPanel, closeVideoPlayer, closeViewerState, restoreViewerFromHistory]);
 
   const selectViewerImage = useCallback((image: GalleryImage) => {
     galleryLayoutRef.current?.select(image);
@@ -582,9 +638,25 @@ function App() {
 
   useEffect(() => {
     const applyHistoryState = (state: unknown) => {
-      ++searchNavigationRef.current;
       const gallery = readGalleryHistory(state);
       const changedGallery = gallery && gallery.key !== galleryHistoryRef.current.key;
+      let entry = readViewerHistoryEntry(state);
+      if (restoreVideoPanel(entry, !changedGallery)) return;
+      const playerEntry = videoPlayerEntryRef.current;
+      const returningToCover = !changedGallery && entry && !entry.videoPlayerOpen
+        && playerEntry?.session === entry.session && playerEntry.depth === entry.depth;
+      const startSlideshow = Boolean(returningToCover && slideshowAfterPlayerRef.current);
+      slideshowAfterPlayerRef.current = false;
+      if (returningToCover && entry) {
+        if (playerEntry.image.id === entry.image.id) {
+          entry = { ...entry, returnAnchor: null };
+        } else {
+          // Episode navigation replaces the player entry. Show the episode the user just watched.
+          entry = { ...entry, image: playerEntry.image, branch: playerEntry.branch, similarPage: null, returnAnchor: null };
+          try { writeHistoryState(viewerHistoryState(entry), window.location.href, true); } catch { /* Restore the cover locally. */ }
+        }
+      }
+      ++searchNavigationRef.current;
       if (changedGallery) {
         galleryHistoryRef.current = gallery;
         historyRestoreRef.current = gallery;
@@ -597,12 +669,13 @@ function App() {
         setImageFilters(gallery.filters);
         setExploreSeed(gallery.seed);
       }
-      const entry = readViewerHistoryEntry(state);
       viewerHistoryActiveRef.current = Boolean(entry);
       viewerHistoryClosingRef.current = false;
       if (entry) {
         const parent = viewerBranchRef.current?.parent;
-        restoreViewerFromHistory(entry, !changedGallery && Boolean(parent && parent.session === entry.session && parent.depth === entry.depth));
+        const returningToParent = !changedGallery && !returningToCover
+          && Boolean(parent && parent.session === entry.session && parent.depth === entry.depth);
+        restoreViewerFromHistory(entry, returningToParent, startSlideshow);
       } else if (viewerImageIdRef.current) {
         closeViewerState();
       }
@@ -615,10 +688,11 @@ function App() {
     const currentEntry = readViewerHistoryEntry(window.history.state);
     viewerHistoryActiveRef.current = Boolean(currentEntry);
     if (currentEntry && !viewerImageIdRef.current) {
+      restoreVideoPanel(currentEntry, true);
       restoreViewerFromHistory(currentEntry);
     }
     return () => window.removeEventListener("popstate", onPopState);
-  }, [closeViewerState, restoreViewerFromHistory, resetHome]);
+  }, [closeViewerState, restoreVideoPanel, restoreViewerFromHistory, resetHome]);
 
   useEffect(() => {
     if (!viewerImageId || !viewerCanLoadMore) return;
@@ -627,9 +701,14 @@ function App() {
     if (index >= 0 && index >= count - VIEWER_PAGE_PREFETCH_DISTANCE) void loadMoreViewer();
   }, [galleryViewerIndex, images.length, loadMoreViewer, viewerCanLoadMore, viewerImageId, viewerBranch]);
 
-  const showViewerImage = useCallback((candidate: GalleryImage, branch: ViewerBranch | null) => {
+  const showViewerImage = useCallback((candidate: GalleryImage, branch: ViewerBranch | null, keepVideoPlayerOpen = false) => {
     if (viewerHistoryClosingRef.current) return;
-    recordViewerHistory(candidate, branch, true);
+    const entry = readViewerHistoryEntry(window.history.state);
+    if (!keepVideoPlayerOpen || entry?.videoPlayerOpen) {
+      recordViewerHistory(candidate, branch, true, null, null, keepVideoPlayerOpen);
+    }
+    setVideoPlayerOpen(keepVideoPlayerOpen);
+    if (!keepVideoPlayerOpen) videoPlayerEntryRef.current = null;
     updateViewerBranch(branch);
     setViewerDiscoveredImages(current => appendUniqueImages(current, [candidate]));
     const candidates = branch?.images ?? appendUniqueImages(viewerImages, [candidate]);
@@ -641,15 +720,25 @@ function App() {
     cancelViewerReturn();
   }, [recordViewerHistory, resetSimilarSearch, updateViewerBranch, viewerImages, cancelViewerReturn]);
 
+  const selectVideoEpisode = useCallback((candidate: GalleryImage) => {
+    if (!candidate.video || candidate.id === viewerImageIdRef.current) return;
+    const branch = viewerBranchRef.current;
+    const index = branch?.images.findIndex(image => image.id === candidate.id) ?? -1;
+    showViewerImage(candidate, branch && index >= 0 ? { ...branch, index } : null, true);
+  }, [showViewerImage]);
+
   const openViewerImage = useCallback((candidate: GalleryImage, action: ImageCardAction = "view") => {
     if (action === "details") { setInfoImage(candidate); return; }
     if (action === "similar") { openSimilarSearch(candidate); return; }
-    if (action === "slideshow") setSlideshowRequest(current => current + 1);
+    if (action === "slideshow") {
+      if (closeVideoPlayer(true)) return;
+      setSlideshowRequest(current => current + 1);
+    }
     if (candidate.id === viewerImageIdRef.current) return;
     const branch = viewerBranchRef.current;
     const index = branch?.images.findIndex(image => image === candidate) ?? -1;
     showViewerImage(candidate, branch && index >= 0 ? { ...branch, index } : null);
-  }, [openSimilarSearch, showViewerImage]);
+  }, [closeVideoPlayer, openSimilarSearch, showViewerImage]);
 
   const openRelatedViewerImage = useCallback((candidate: GalleryImage, action: ImageCardAction = "view", pointerY?: number) => {
     if (action !== "view" && action !== "slideshow") { openViewerImage(candidate, action); return; }
@@ -665,6 +754,8 @@ function App() {
     viewerLoadJobRef.current?.controller.abort();
     stopMediaPreview();
     recordViewerHistory(candidate, branch);
+    setVideoPlayerOpen(false);
+    videoPlayerEntryRef.current = null;
     updateViewerBranch(branch);
     prepareViewerImages(branch.images, index);
     resetSimilarSearch();
@@ -796,6 +887,10 @@ function App() {
           <h2 className="favorites-images-title">照片与视频</h2>
         </>}
         {albumPath && !browsingImageSearch && <><a className="album-back" href="/?view=albums" onClick={event => { if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return; event.preventDefault(); navigateGallery({ section: "albums", path: "" }); }}><ChevronLeft size={17} />返回相册</a><header className="albums-heading"><h1>{summary?.albums.find(album => album.path === albumPath)?.name ?? albumPath.split("/").pop()}</h1></header></>}
+        {!browsingImageSearch && imagePage.filenameFallback && <div className="error-banner" role="status">
+          <span>语义搜索暂时不可用，本次仅按文件名搜索。</span>
+          <button type="button" onClick={reloadGallery}>重试语义搜索</button>
+        </div>}
         {pageError && (
           <div className="error-banner" role="alert">
             <span>{pageError}</span>
@@ -899,6 +994,11 @@ function App() {
           hasMore={viewerCanLoadMore}
           loadingMore={pageLoadingMore || viewerLoadingMore}
           onNavigate={navigateViewer}
+          videoPlayerOpen={videoPlayerOpen}
+          onPlayVideo={openVideoPlayer}
+          onSelectEpisode={selectVideoEpisode}
+          videoPanel={videoPanel?.imageId === viewerImageId ? videoPanel.name : null}
+          onVideoPanelChange={changeVideoPanel}
           onLoadMoreImages={loadMoreViewer}
           onClose={closeViewer}
           slideshowRequest={slideshowRequest}
@@ -908,6 +1008,7 @@ function App() {
           onClearSelection={clearSelection}
           selectionDisabled={manager.busy}
           similarActive={similarActive}
+          restoringSimilar={viewerReturnRequest?.parentImageId === viewerImageId}
           similarImages={similarActive ? similarPage.images : []}
           similarTotal={similarActive ? similarPage.total : 0}
           similarHasMore={similarActive && similarPage.nextOffset !== null}

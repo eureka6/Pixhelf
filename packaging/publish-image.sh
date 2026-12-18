@@ -12,10 +12,10 @@ case "$IMAGE_ARCHITECTURES" in
 esac
 work="$(mktemp -d /tmp/pixhelf-oci.XXXXXX)"
 trap 'rm -rf "$work"' EXIT
-model_revision=f4a64596bbcf9a2a94591b74b9dc39b2e4e77e3e
-model_checksum=29cc0b2bcf6ff777f2e15742be92b110e4acbdb2068356e862c4637a4b15fe4f
-vocab_checksum=45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c
-model_name=chinese-clip-vit-base-patch16-f4a64596
+model_revision=75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2
+model_checksum=612923381c76ec5a9bed335d1c48827e3f2e506ac31b044b63b2031fadee6a0b
+tokenizer_checksum=cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322
+model_name=siglip2-base-patch16-224
 model_path="/opt/pixhelf/models/$model_name"
 model_root="$work/model-root"
 model_layer="$work/model-layer.tar"
@@ -57,7 +57,7 @@ download_model_artifact() {
   checksum="$2"
   expected_size="$3"
   destination="$model_root$model_path/$filename"
-  url="https://huggingface.co/OFA-Sys/chinese-clip-vit-base-patch16/resolve/$model_revision/$filename"
+  url="https://huggingface.co/google/$model_name/resolve/$model_revision/$filename"
 
   curl --proto '=https' --tlsv1.2 --silent --show-error --fail --location \
     --retry 5 \
@@ -76,7 +76,7 @@ download_model_artifact() {
 verify_model_base() {
   retry_remote crane manifest "$model_base_ref" >"$work/model-manifest.json" || return 1
   retry_remote crane config "$model_base_ref" >"$work/model-config.json" || return 1
-  MODEL_REVISION="$model_revision" MODEL_CHECKSUM="$model_checksum" VOCAB_CHECKSUM="$vocab_checksum" \
+  MODEL_REVISION="$model_revision" MODEL_CHECKSUM="$model_checksum" TOKENIZER_CHECKSUM="$tokenizer_checksum" \
     MODEL_PATH="$model_path" node - "$work/model-manifest.json" "$work/model-config.json" <<'NODE'
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -87,7 +87,7 @@ assert.equal(config.rootfs?.diff_ids?.length, 1, 'model base rootfs');
 const labels = config.config?.Labels ?? {};
 assert.equal(labels['io.pixhelf.model.revision'], process.env.MODEL_REVISION);
 assert.equal(labels['io.pixhelf.model.sha256'], process.env.MODEL_CHECKSUM);
-assert.equal(labels['io.pixhelf.model.vocab-sha256'], process.env.VOCAB_CHECKSUM);
+assert.equal(labels['io.pixhelf.model.tokenizer-sha256'], process.env.TOKENIZER_CHECKSUM);
 assert.ok(config.config.Env?.includes(`PIXHELF_TEXT_SEARCH_MODEL=${process.env.MODEL_PATH}`));
 NODE
 }
@@ -103,8 +103,8 @@ if [ "$model_cache_hit" = true ]; then
 else
   echo '[cache] Model base unavailable or outdated; downloading and verifying pinned sources'
   mkdir -p "$model_root$model_path"
-  download_model_artifact model.safetensors "$model_checksum" 753106020
-  download_model_artifact vocab.txt "$vocab_checksum" 109540
+  download_model_artifact model.safetensors "$model_checksum" 1500800904
+  download_model_artifact tokenizer.json "$tokenizer_checksum" 34363039
   chmod 0755 "$model_root/opt" "$model_root/opt/pixhelf" "$model_root/opt/pixhelf/models" "$model_root$model_path"
   tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
     -cf "$model_layer" -C "$model_root" opt
@@ -114,7 +114,7 @@ else
     --env "PIXHELF_TEXT_SEARCH_MODEL=$model_path" \
     --label "io.pixhelf.model.revision=$model_revision" \
     --label "io.pixhelf.model.sha256=$model_checksum" \
-    --label "io.pixhelf.model.vocab-sha256=$vocab_checksum")
+    --label "io.pixhelf.model.tokenizer-sha256=$tokenizer_checksum")
   verify_model_base
   retry_remote crane tag "$model_base_ref" "$model_cache_tag"
 fi

@@ -21,6 +21,17 @@ export function constrainedNetwork(): boolean {
   return Boolean(navigation?.requestStart && navigation.responseStart - navigation.requestStart >= 250);
 }
 
+export function galleryLookahead(viewportHeight: number) {
+  // Small thumbnails need a head start even on slow links. Only an explicit
+  // Save-Data preference suppresses speculative downloads, never row mounting.
+  const screens = limitedBandwidth() ? 1 : constrainedNetwork() ? 2 : 1.5;
+  const rows = Math.round(Math.min(2400, Math.max(1000, viewportHeight * screens)));
+  const thumbnails = connectionInfo()?.saveData ? 0 : rows;
+  // Fetch page metadata early enough for the subsequent thumbnail requests.
+  const page = thumbnails + Math.max(800, viewportHeight);
+  return { rows, thumbnails, page };
+}
+
 export function canPrefetchMedia(): boolean {
   return document.visibilityState === "visible" && !constrainedNetwork();
 }

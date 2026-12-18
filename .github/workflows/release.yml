@@ -14,19 +14,23 @@ on:
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - 'packaging/build-media-runtime.sh'
-      - 'xtask/Cargo.toml'
+      - 'build.rs'
+      - 'packaging/assets.rs'
+      - 'frontend/package-lock.json'
+      - 'frontend/libmedia-assets.json'
+      - 'packaging/release-tools.txt'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ github.event_name == 'push' && github.ref_type == 'branch' && 'warm' || 'publish' }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
 
 jobs:
   build:
-    strategy: &release-matrix
+    strategy:
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -39,16 +43,13 @@ jobs:
             machine: AArch64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
-    env: &release-build-env
+    env:
       BINARY_ARCH: ${{ matrix.arch }}
       BINARY_NAME: ${{ matrix.asset }}
       ELF_MACHINE: ${{ matrix.machine }}
       CARGO_TARGET_DIR: target/release-cache
-      CARGO_ZIGBUILD_VERSION: '0.23.0'
-      ZIG_VERSION: '0.16.0'
-      MESON_VERSION: '1.10.0'
-      NINJA_VERSION: '1.13.0'
-    steps: &release-build-steps
+      RELEASE_ASSETS: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+    steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -63,19 +64,6 @@ jobs:
             test "$GITHUB_REF_NAME" = "v$version"
           fi
           node -e 'const m=require("./frontend/package.json"); const l=require("./frontend/package-lock.json"); if ([m.version,l.version,l.packages[""].version].some(v=>v!==process.argv[1])) process.exit(1)' "$version"
-      - name: Prepare build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils file musl-tools nasm pkg-config python3-venv
-          rust_version=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$rust_version" --profile minimal --no-self-update
-          rustup target add "$BINARY_ARCH-unknown-linux-musl" --toolchain "$rust_version"
-          python3 -m venv "$RUNNER_TEMP/pixhelf-tools"
-          "$RUNNER_TEMP/pixhelf-tools/bin/pip" install --disable-pip-version-check \
-            "cargo-zigbuild==$CARGO_ZIGBUILD_VERSION" "ziglang==$ZIG_VERSION" \
-            "meson==$MESON_VERSION" "ninja==$NINJA_VERSION"
-          echo "$RUNNER_TEMP/pixhelf-tools/bin" >> "$GITHUB_PATH"
-          echo "CARGO_ZIGBUILD_PYTHON_PATH=$RUNNER_TEMP/pixhelf-tools/bin/python" >> "$GITHUB_ENV"
       - name: Restore native media build
         id: media-cache
         uses: actions/cache/restore@v4
@@ -88,37 +76,49 @@ jobs:
             target/media/${{ matrix.arch }}/LICENSE.*
             target/media/${{ matrix.arch }}/packed-cache
             target/media/sources
-            target/frontend-cache/packed
-          key: media-linux-${{ matrix.arch }}-zig${{ env.ZIG_VERSION }}-meson${{ env.MESON_VERSION }}-ninja${{ env.NINJA_VERSION }}-${{ hashFiles('packaging/build-media-runtime.sh') }}
-      - name: Confirm native media cache hit
-        if: steps.media-cache.outputs.cache-hit == 'true'
-        run: echo 'Native media cache hit'
-      - name: Build native media runtime
-        run: |
-          export PIXHELF_MEDIA_CC="$CARGO_ZIGBUILD_PYTHON_PATH -m ziglang cc -target $BINARY_ARCH-linux-musl"
-          sh packaging/build-media-runtime.sh "$BINARY_ARCH-unknown-linux-musl" target/media
-      - uses: Swatinem/rust-cache@v2
-        id: rust-cache
+          key: media-musl-gcc-${{ matrix.runner }}-${{ hashFiles('packaging/release-tools.txt', 'packaging/build-media-runtime.sh') }}
+      - uses: actions/setup-python@v5
+        if: steps.media-cache.outputs.cache-hit != 'true'
         with:
-          shared-key: linux-release
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: packaging/release-tools.txt
+      - name: Prepare build tools
+        run: |
+          test "$(uname -m)" = "$BINARY_ARCH"
+          packages=(musl-tools binutils)
+          if [[ "${{ steps.media-cache.outputs.cache-hit }}" != true ]]; then
+            packages+=(pkg-config)
+            if [[ "$BINARY_ARCH" == x86_64 ]]; then packages+=(nasm); fi
+            python -m pip install --disable-pip-version-check -r packaging/release-tools.txt
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          rust_version=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$rust_version" --profile minimal --no-self-update --target "$BINARY_ARCH-unknown-linux-musl"
+      - name: Install web dependencies
+        run: npm --prefix frontend ci --prefer-offline --no-audit --no-fund
+      # npm ci wipes node_modules. Restore the checksum-verified modules afterwards.
+      - name: Reuse player modules and compressed assets
+        uses: actions/cache@v4
+        with:
+          path: |
+            frontend/node_modules/.cache/libmedia-*
+            target/frontend-cache/packed
+          key: browser-assets-${{ hashFiles('frontend/libmedia-assets.json', 'frontend/package-lock.json', 'packaging/assets.rs', 'frontend/vite.config.ts') }}
+      - uses: Swatinem/rust-cache@v2
+        with:
           workspaces: . -> target/release-cache
           cache-bin: false
-          key: musl-${{ matrix.arch }}-zig${{ env.ZIG_VERSION }}-zigbuild${{ env.CARGO_ZIGBUILD_VERSION }}
-          save-if: ${{ (github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
-      - name: Confirm exact Rust cache hit
-        if: steps.rust-cache.outputs.cache-hit == 'true'
-        run: echo 'Exact Rust cache hit'
-      - name: Build frontend assets
+          key: musl-gcc-${{ matrix.runner }}
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Build Pixhelf release
         run: |
-          npm --prefix frontend ci --no-audit --no-fund
-          npm --prefix frontend run build
-      - name: Build Rust release
-        run: |
-          export PIXHELF_SKIP_FRONTEND_BUILD=1
-          export PIXHELF_MEDIA_CC="$CARGO_ZIGBUILD_PYTHON_PATH -m ziglang cc -target $BINARY_ARCH-linux-musl"
-          cargo zigbuild --release --locked --target "$BINARY_ARCH-unknown-linux-musl"
-      - name: Save media build and compressed assets
-        if: steps.media-cache.outputs.cache-hit != 'true' && (github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+          export "CC_${BINARY_ARCH}_unknown_linux_musl=musl-gcc"
+          export "CARGO_TARGET_${BINARY_ARCH^^}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
+          cargo build --release --locked --target "$BINARY_ARCH-unknown-linux-musl"
+      - name: Save media build on the default branch
+        if: steps.media-cache.outputs.cache-hit != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: actions/cache/save@v4
         with:
           path: |
@@ -129,38 +129,44 @@ jobs:
             target/media/${{ matrix.arch }}/LICENSE.*
             target/media/${{ matrix.arch }}/packed-cache
             target/media/sources
-            target/frontend-cache/packed
           key: ${{ steps.media-cache.outputs.cache-primary-key }}
-      - name: Pack and verify standalone file
+      - name: Verify native Docker executable
         run: |
           binary="$CARGO_TARGET_DIR/$BINARY_ARCH-unknown-linux-musl/release/pixhelf"
           readelf -h "$binary" | grep -F "$ELF_MACHINE"
-          sh packaging/pack-release.sh "$binary" "dist/$BINARY_NAME"
+          if readelf -l "$binary" | grep -q INTERP || readelf -d "$binary" | grep -q NEEDED; then
+            echo "Docker executable must be statically linked" >&2
+            exit 1
+          fi
+          install -Dm755 "$binary" "image/$BINARY_NAME"
+          wc -c "image/$BINARY_NAME"
+          env PATH=/nonexistent "image/$BINARY_NAME" --check-media
+      - uses: actions/upload-artifact@v4
+        if: env.RELEASE_ASSETS == 'true'
+        with:
+          name: image-${{ matrix.asset }}
+          path: image/${{ matrix.asset }}
+          compression-level: 1
+          if-no-files-found: error
+      - name: Pack and verify standalone file
+        if: env.RELEASE_ASSETS == 'true'
+        run: |
+          sh packaging/pack-release.sh "image/$BINARY_NAME" "dist/$BINARY_NAME"
           env PATH=/nonexistent "dist/$BINARY_NAME" --help >/dev/null
           env PATH=/nonexistent "dist/$BINARY_NAME" --check-media
       - name: Archive corresponding media sources
-        if: github.job == 'build' && matrix.arch == 'x86_64'
+        if: matrix.arch == 'x86_64' && env.RELEASE_ASSETS == 'true'
         run: |
-          tar -cJf dist/pixhelf-media-sources.tar.xz \
+          XZ_OPT="-1 -T2" tar -cJf dist/pixhelf-media-sources.tar.xz \
             packaging/build-media-runtime.sh packaging/pack-release.sh \
             packaging/assets.rs packaging/THIRD_PARTY.md target/media/sources/
       - uses: actions/upload-artifact@v4
-        if: github.job == 'build'
+        if: env.RELEASE_ASSETS == 'true'
         with:
           name: ${{ matrix.asset }}
-          path: |
-            dist/${{ matrix.asset }}
-            dist/pixhelf-media-sources.tar.xz
+          path: dist/
+          compression-level: 0
           if-no-files-found: error
-
-  warm-build:
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.4.1-beta.2'
-    needs: build
-    strategy: *release-matrix
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
-    env: *release-build-env
-    steps: *release-build-steps
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -206,7 +212,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: pixhelf-*-linux
+          pattern: image-pixhelf-*-linux
           merge-multiple: true
           path: dist
       - name: Set image version
@@ -226,6 +232,8 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          cache-from: type=registry,ref=${{ env.IMAGE }}:latest
+          cache-to: type=inline
           tags: ${{ env.IMAGE }}:${{ steps.version.outputs.tag }}
           build-args: |
             VERSION=${{ steps.version.outputs.tag }}
@@ -242,6 +250,11 @@ jobs:
             | sort == ["amd64", "arm64"]
           '
           docker run --rm "$ref" --check-media
+      - name: Update beta for a verified beta tag
+        if: github.event_name == 'push' && github.ref_type == 'tag' && contains(steps.version.outputs.tag, '-beta.')
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: docker buildx imagetools create --tag "$IMAGE:beta" "$IMAGE@$IMAGE_DIGEST"
       - name: Update latest for a stable release
         if: ${{ !contains(steps.version.outputs.tag, '-') }}
         env:

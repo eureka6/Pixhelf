@@ -7,16 +7,10 @@
 /.build-tools/
 /dist/
 /frontend/node_modules/
-/frontend/tests/
-/packaging/check-publish.mjs
-/packaging/check-standalone.mjs
 /frontend/dist/
-/frontend/dist.next/
-/frontend/dist.previous/
 /frontend/__pycache__/
 /frontend/target/
 /xtask/target/
-/frontend/.local-tests/
 /models/
 *.log
 /.env
@@ -25,7 +19,6 @@
 /pixhelf-password.hash
 /SOURCE-MANIFEST.sha256
 
-# Local workflows and browser checks.
+# Local workflows and notes.
 /.forgejo/
-/frontend/scripts/test-local.mjs
 /docs/alternatives/

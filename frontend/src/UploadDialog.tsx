@@ -1,11 +1,11 @@
 import { useRef, useState } from "react";
 import type { UploadQueue } from "./app/useUploadQueue";
-import { Check, ImageIcon, Upload, X } from "./icons";
+import { Check, ImageIcon, Play, Upload, X } from "./icons";
 import type { Album } from "./types";
 import { useModalDialog } from "./useModalDialog";
+import { UPLOAD_ACCEPT, uploadLimit } from "./uploadFiles";
 
 const FILES_PER_PAGE = 60;
-const ACCEPT = ".jpg,.jpeg,.png,.webp,.gif,.heic,.heif";
 
 export function UploadDialog({ albums, queue, onClose, onFinish }: {
   albums: Album[]; queue: UploadQueue; onClose: () => void; onFinish: () => void;
@@ -42,7 +42,7 @@ export function UploadDialog({ albums, queue, onClose, onFinish }: {
       setDragging(false);
       void queue.addDrop(event.dataTransfer);
     }}>
-    <header className="settings-header"><h2 id="upload-title"><Upload size={19} />上传图片</h2>
+    <header className="settings-header"><h2 id="upload-title"><Upload size={19} />上传图片和视频</h2>
       <button type="button" className="icon-button" aria-label="关闭上传" onClick={onClose} autoFocus><X size={20} /></button></header>
     <div className="upload-content" ref={content}>
       <label className="upload-destination">上传到<select value={destination} disabled={working || done > 0} onChange={event => queue.setDestination(event.currentTarget.value)}>
@@ -50,27 +50,27 @@ export function UploadDialog({ albums, queue, onClose, onFinish }: {
         {destination && !albums.some(album => album.path === destination) && <option value={destination}>{destination}</option>}
         {albums.map(album => <option key={album.path} value={album.path}>{album.path}</option>)}
       </select></label>
-      <input ref={input} type="file" accept={ACCEPT} multiple hidden disabled={working} onChange={event => {
+      <input ref={input} type="file" accept={UPLOAD_ACCEPT} multiple hidden disabled={working} onChange={event => {
         if (event.currentTarget.files) queue.choose(event.currentTarget.files);
         event.currentTarget.value = "";
       }} />
       <button type="button" className="upload-dropzone" data-dragging={dragging} disabled={working} onClick={() => input.current?.click()}>
-        <Upload size={28} strokeWidth={1.5} /><strong>选择图片，或拖入图片和文件夹</strong>
-        <small>JPG、PNG、WebP、GIF、HEIC · 每张最大 50 MB</small>
+        <Upload size={28} strokeWidth={1.5} /><strong>选择图片或视频，也可拖入文件夹</strong>
+        <small>图片每张最大 50 MB · 视频每个最大 1 GB</small>
       </button>
       {error && <p className="upload-error" role="alert">{error}</p>}
       {items.length > 0 && <ul className="upload-list">{items.slice(pageStart, pageStart + FILES_PER_PAGE).map((item, pageIndex) => {
         const index = pageStart + pageIndex;
         const path = item.folder ? `${item.folder}/${item.file.name}` : item.file.name;
         return <li key={`${path}-${index}`}>
-          <span className="upload-file-icon"><ImageIcon size={18} /></span>
+          <span className="upload-file-icon">{uploadLimit(item.file.name)?.kind === "video" ? <Play size={18} /> : <ImageIcon size={18} />}</span>
           <div className="upload-file-copy"><strong title={path}>{path}</strong>
             <small data-error={item.status === "error"}>{item.status === "error" ? item.error : item.status === "done"
               ? item.savedName && item.savedName !== item.file.name ? `已上传 · 已保存为 ${item.savedName}` : "已上传" : item.status === "uploading"
               ? item.progress === 100 ? "正在保存到图库…" : `正在上传 ${item.progress}%` : `${(item.file.size / 1024 / 1024).toFixed(1)} MB · 等待上传`}</small>
             {item.status === "uploading" && <progress max={100} value={item.progress} aria-label={`${path} 上传进度`} />}
           </div>
-          {item.status === "done" ? <Check className="upload-complete" size={18} /> : <button type="button" className="icon-button" disabled={working} aria-label={`移除 ${path}`} onClick={() => queue.remove(index)}><X size={16} /></button>}
+          {item.status === "done" ? <Check className="upload-complete" size={18} /> : item.status === "uploading" ? <button type="button" className="icon-button" title="取消当前文件，继续后续上传" aria-label={`取消上传 ${path}`} onClick={queue.skipCurrent}><X size={16} /></button> : <button type="button" className="icon-button" disabled={working} aria-label={`移除 ${path}`} onClick={() => queue.remove(index)}><X size={16} /></button>}
         </li>;
       })}</ul>}
     </div>
@@ -80,7 +80,7 @@ export function UploadDialog({ albums, queue, onClose, onFinish }: {
       <button type="button" className="settings-secondary" disabled={currentPage + 1 === pageCount} onClick={() => showPage(currentPage + 1)}>下一页</button>
     </nav>}
     <footer className="search-dialog-footer"><p className="upload-status" role="status">{reading ? "正在读取拖入的内容…" : items.length
-      ? queue.started ? `已上传 ${done} / ${items.length} 张` : `已选择 ${items.length} 张图片` : ""}</p>
+      ? queue.started ? `已上传 ${done} / ${items.length} 个文件` : `已选择 ${items.length} 个文件` : ""}</p>
       {pending ? <button type="button" className="dialog-primary" onClick={onClose}>转到后台</button>
         : done > 0 && !waiting ? <button type="button" className="dialog-primary" disabled={reading} onClick={onFinish}>完成<Check size={17} /></button>
         : <button type="button" className="dialog-primary" disabled={working || !waiting} onClick={() => void queue.start()}>{failed ? "重试失败项" : "开始上传"}</button>}

@@ -23,6 +23,12 @@
 - **整理图库** · 使用相册、收藏和回收站，支持拖放上传与原文件下载。
 - **接入外部存储** · 支持 OpenList 和 WebDAV。服务器保存预览，打开照片时加载原图。
 
+## 实况照片与文件操作
+
+内嵌动态片段的照片直接使用原文件。分开的照片和视频放在同一目录，主文件名相同且识别到匹配的 Apple 媒体标识时会自动配对。导出时丢失标识的，可以把配套视频命名为 `IMG_001.live.mov`、`IMG_001.live.mp4` 或 `IMG_001.live.m4v`，对应照片例如 `IMG_001.jpg`。普通同名视频会单独显示。遇到多个匹配候选时，先确认文件内容再整理。
+
+移动、复制或删除实况照片会同时处理已配对的视频。相册卡片只统计本目录媒体，整册移动、删除和下载包含下级目录及非媒体文件，请查看确认框中的数量与大小。访客分享按单个相册设置。
+
 ## 部署
 
 推荐使用 **Docker Compose**，支持 Linux amd64 和 arm64。保存 [compose.yml](./compose.yml)，在同目录运行：
@@ -36,4 +42,4 @@ docker compose up -d
 
 ## 外部代码与组件
 
-Pixhelf 使用 Rust、Axum 和 React，集成 libmedia、FFmpeg 和 Chinese-CLIP。内嵌媒体组件的来源和许可证见[组件说明](./packaging/THIRD_PARTY.md)。
+Pixhelf 使用 Rust、Axum 和 React，集成 libmedia、FFmpeg 和 SigLIP 2 Base。组件的来源和许可证见[组件说明](./packaging/THIRD_PARTY.md)。

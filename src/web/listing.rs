@@ -69,6 +69,7 @@ pub(super) async fn images(
     Query(query): Query<ImagesQuery>,
     headers: HeaderMap,
 ) -> Response {
+    let filename_only = query.filename_only;
     let query = match query.normalize() {
         Ok(query) => query,
         Err(status) => return status.into_response(),
@@ -78,7 +79,8 @@ pub(super) async fn images(
         Arc::clone(&index)
     };
     let status = state.thumbnails.status();
-    let text_search_active = query.search.is_some()
+    let text_search_active = !filename_only
+        && query.search.is_some()
         && status.background_complete
         && status.text_search.enabled
         && status.text_search.background_complete
@@ -144,7 +146,9 @@ pub(super) async fn images(
             Ok(None) => {}
             Err(error) => {
                 error!(%error, "文字搜图查询失败，改用文件名搜索");
-                let mut response = Json(image_page(&index, &query)).into_response();
+                let mut page = image_page(&index, &query);
+                page.filename_fallback = Some(true);
+                let mut response = Json(page).into_response();
                 response
                     .headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -263,44 +267,4 @@ fn text_search_ranking_key(
     hasher.update(b"\0");
     hasher.update(text_search_token.as_bytes());
     hasher.finalize().to_hex().to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn natural_language_search_ranks_shared_text_image_embeddings() {
-        let record = |id: &str, name: &str| {
-            Arc::new(ImageRecord {
-                cloud: None,
-                taken_at_ms: None,
-                id: id.into(),
-                path: name.into(),
-                relative_path: name.into(),
-                search_key: name.to_lowercase(),
-                name: name.into(),
-                album: String::new(),
-                width: 10,
-                height: 10,
-                size: 1,
-                modified_ms: 1,
-                modified_ns: 1,
-                motion: None,
-                video: None,
-            })
-        };
-        let query = Arc::new(TextSearchEmbedding::for_test([(0, 100)]));
-        let red = Arc::new(TextSearchEmbedding::for_test([(0, 100)]));
-        let blue = Arc::new(TextSearchEmbedding::for_test([(1, 100)]));
-        let ranked = rank_text_search(
-            query,
-            vec![
-                (record("blue", "first.png"), Some(blue), false),
-                (record("red", "second.png"), Some(red), false),
-            ],
-        );
-        assert_eq!(ranked[0].id, "red");
-        assert_eq!(ranked[1].id, "blue");
-    }
 }

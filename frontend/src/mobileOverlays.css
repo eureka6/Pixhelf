@@ -57,8 +57,8 @@
   dialog.settings-dialog:not(.search-dialog):not(.upload-dialog) { height: min(580px, var(--panel-height)); }
   .settings-dialog .settings-layout { flex-direction: column; }
   .settings-dialog .settings-nav {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    display: flex;
+    overflow-x: auto;
     flex: none;
     gap: 4px;
     padding: 4px 8px;
@@ -67,13 +67,14 @@
   }
   .settings-dialog .settings-nav button {
     display: flex;
-    flex-direction: row;
+    flex: 1 0 auto;
+    flex-direction: column;
     justify-content: center;
     gap: 4px;
-    width: 100%;
-    min-width: 0;
+    width: auto;
+    min-width: min-content;
     min-height: 44px;
-    padding: 6px 2px;
+    padding: 6px 4px;
     font-size: 12px;
     white-space: nowrap;
   }
@@ -160,7 +161,7 @@
 @media (max-width: 380px) {
   .search-dialog .gallery-filter-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .search-dialog .gallery-filter-fields .gallery-filter-sort { grid-column: 1 / -1; }
-}
-@media (max-width: 380px) {
+  .settings-dialog .settings-nav { gap: 2px; padding-inline: 4px; }
+  .settings-dialog .settings-nav button { flex-basis: 44px; padding-inline: 2px; }
   .settings-dialog .settings-nav button svg { display: none; }
 }

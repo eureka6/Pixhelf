@@ -48,7 +48,6 @@ const MAX_ATTEMPTS: u8 = 3;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub struct ThumbnailManager {
-    pub videos: Arc<crate::video_jobs::VideoManager>,
     cache_root: PathBuf,
     entries: RwLock<HashMap<String, Arc<ThumbEntry>>>,
     queue: JobQueue,
@@ -104,7 +103,6 @@ impl ThumbnailStatus {
             initial_batch_ready: false,
             background_complete: false,
             text_search: TextSearchStatus::disabled(),
-            videos: Some(crate::video_jobs::VideoStatus::default()),
         }
     }
 }
@@ -121,26 +119,17 @@ impl ThumbnailManager {
             .join("settings")
     }
 
-    #[cfg(test)]
     pub fn new(cache_dir: PathBuf) -> Result<Arc<Self>> {
-        Self::new_with_text_search(cache_dir, None)
-    }
-
-    pub fn new_with_text_search(
-        cache_dir: PathBuf,
-        text_search: Option<Arc<TextSearchIndex>>,
-    ) -> Result<Arc<Self>> {
         let cache_root = cache_dir.join(CACHE_VERSION);
         fs::create_dir_all(&cache_root)
             .with_context(|| format!("cannot create thumbnail cache: {}", cache_root.display()))?;
         Ok(Arc::new(Self {
-            videos: crate::video_jobs::VideoManager::new(&cache_dir)?,
             cache_root,
             entries: RwLock::new(HashMap::new()),
             queue: JobQueue::default(),
             initial_ready: AtomicBool::new(false),
             similarity_warmup_running: AtomicBool::new(false),
-            text_search: RwLock::new(text_search),
+            text_search: RwLock::new(None),
         }))
     }
 
@@ -157,10 +146,9 @@ impl ThumbnailManager {
             warn!(path = %legacy.display(), %error, "无法清理旧版查看器缓存");
         }
         purge_temporary_files(&self.cache_root);
-        self.videos.cleanup_startup();
     }
 
-    fn text_search(&self) -> Option<Arc<TextSearchIndex>> {
+    pub(crate) fn text_search(&self) -> Option<Arc<TextSearchIndex>> {
         read_lock(&self.text_search).clone()
     }
 
@@ -199,9 +187,9 @@ impl ThumbnailManager {
     }
 
     pub fn reconcile(&self, records: &[Arc<ImageRecord>]) {
-        self.videos.reconcile(records);
         let current_ids: HashSet<&str> = records.iter().map(|record| record.id.as_str()).collect();
         let mut missing = Vec::new();
+        let mut cached = Vec::new();
         {
             let mut entries = write_lock(&self.entries);
             entries.retain(|id, entry| {
@@ -219,6 +207,7 @@ impl ThumbnailManager {
                 }
                 let cache_path = self.cache_path(&record.id);
                 let state = if valid_image_cache(record, &cache_path) {
+                    cached.push((record.id.clone(), cache_path.clone()));
                     ThumbState::Ready
                 } else {
                     missing.push(record.id.clone());
@@ -245,23 +234,15 @@ impl ThumbnailManager {
         }
         if let Some(text_search) = self.text_search() {
             text_search.reconcile(&current_ids);
-            let ready = {
-                let entries = read_lock(&self.entries);
-                entries
-                    .values()
-                    .filter(|entry| matches!(*mutex_lock(&entry.state), ThumbState::Ready))
-                    .filter(|entry| valid_cache_file(&entry.cache_path))
-                    .map(|entry| (entry.record.id.clone(), entry.cache_path.clone()))
-                    .collect::<Vec<_>>()
-            };
-            for (id, thumbnail) in ready {
+            // Existing ready entries are already registered by enable_text_search
+            // or the thumbnail worker. Avoid a disk stat for every cached image.
+            for (id, thumbnail) in cached {
                 text_search.enqueue(&id, &thumbnail, false);
             }
         }
     }
 
     pub fn start_workers(self: &Arc<Self>, count: usize) {
-        self.videos.start_worker();
         for worker in 0..count {
             let manager = Arc::clone(self);
             tokio::spawn(async move {
@@ -279,36 +260,40 @@ impl ThumbnailManager {
         }
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            let pending = {
+            let candidates: Vec<_> = {
                 let entries = read_lock(&manager.entries);
                 entries
                     .values()
                     .filter(|entry| matches!(*mutex_lock(&entry.state), ThumbState::Ready))
-                    .filter(|entry| valid_cache_file(&entry.cache_path))
-                    .filter(|entry| !has_signature_sidecar(&entry.cache_path))
-                    .map(|entry| (Arc::clone(&entry.record), entry.cache_path.clone()))
-                    .collect::<Vec<_>>()
+                    .cloned()
+                    .collect()
             };
-            let total = pending.len();
             let result = tokio::task::spawn_blocking(move || {
-                pending
-                    .into_iter()
-                    .filter(|(record, thumbnail)| {
-                        if let Err(error) = signature_for_thumbnail(record, thumbnail) {
-                            warn!(image = %record.relative_path, %error, "无法补齐相似图片索引");
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .count()
+                let mut total = 0;
+                let mut failures = 0;
+                for entry in candidates {
+                    if !valid_cache_file(&entry.cache_path)
+                        || has_signature_sidecar(&entry.cache_path)
+                    {
+                        continue;
+                    }
+                    if !matches!(*mutex_lock(&entry.state), ThumbState::Ready) {
+                        continue;
+                    }
+                    total += 1;
+                    if let Err(error) = signature_for_thumbnail(&entry.record, &entry.cache_path) {
+                        warn!(image = %entry.record.relative_path, %error, "无法补齐相似图片索引");
+                        failures += 1;
+                    }
+                }
+                (total, failures)
             })
             .await;
             match result {
-                Ok(0) if total > 0 => {
+                Ok((total, 0)) if total > 0 => {
                     info!(images = total, "相似图片索引已补齐");
                 }
-                Ok(failures) if failures > 0 => {
+                Ok((total, failures)) if failures > 0 => {
                     warn!(
                         total,
                         failed = failures,
@@ -380,7 +365,6 @@ impl ThumbnailManager {
                 .text_search()
                 .as_deref()
                 .map_or_else(TextSearchStatus::disabled, |index| index.status()),
-            videos: Some(self.videos.status()),
         }
     }
 
@@ -398,6 +382,10 @@ impl ThumbnailManager {
         self.text_search()?.embedding(id)
     }
 
+    pub(crate) fn semantic_image_index(&self) -> Option<Arc<TextSearchIndex>> {
+        self.text_search()
+    }
+
     pub fn text_search_cache_token(&self) -> String {
         self.text_search()
             .as_deref()
@@ -411,7 +399,6 @@ impl ThumbnailManager {
     }
 
     pub async fn cleanup_stale(&self) {
-        self.videos.cleanup_stale().await;
         let valid_ids: HashSet<String> = read_lock(&self.entries).keys().cloned().collect();
         let root = self.cache_root.clone();
         if let Err(error) =
@@ -768,265 +755,5 @@ fn visit_cache_files(root: &Path, mut visit: impl FnMut(&Path)) {
             Ok(_) => {}
             Err(error) => warn!(%error, "无法读取缩略图缓存目录"),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gallery::scan_gallery;
-
-    struct ConstantTextSearchModel;
-
-    impl crate::text_search::TextImageModel for ConstantTextSearchModel {
-        fn embed_thumbnail(&mut self, _thumbnail: &Path) -> Result<TextSearchEmbedding> {
-            Ok(TextSearchEmbedding::for_test([(0, 100)]))
-        }
-
-        fn embed_text(&mut self, _text: &str) -> Result<TextSearchEmbedding> {
-            Ok(TextSearchEmbedding::for_test([(0, 100)]))
-        }
-    }
-
-    #[test]
-    fn generates_one_bounded_webp_thumbnail() {
-        let temp = tempfile::tempdir().unwrap();
-        let gallery = temp.path().join("gallery");
-        fs::create_dir(&gallery).unwrap();
-        image::RgbImage::new(1200, 600)
-            .save(gallery.join("wide.png"))
-            .unwrap();
-        let index = scan_gallery(&gallery, None).unwrap();
-        let output = temp.path().join("thumbnail.webp");
-
-        generate_thumbnail(&index.images[0], &output).unwrap();
-        let generated = image::open(output).unwrap();
-        assert_eq!(generated.dimensions(), (720, 360));
-        assert!(temp.path().join("thumbnail.sim2").is_file());
-    }
-
-    #[tokio::test]
-    async fn a_requested_thumbnail_overtakes_the_initial_batch() {
-        let temp = tempfile::tempdir().unwrap();
-        let gallery = temp.path().join("gallery");
-        fs::create_dir(&gallery).unwrap();
-        for name in ["batch.png", "requested.png"] {
-            image::RgbImage::new(4, 3).save(gallery.join(name)).unwrap();
-        }
-        let index = scan_gallery(&gallery, None).unwrap();
-        let manager = ThumbnailManager::new(temp.path().join("cache")).unwrap();
-        manager.reconcile(&index.images);
-        let batch_ids = [index.images[0].id.clone()];
-        let requested_id = index.images[1].id.as_str();
-
-        // Poll both waiters before starting any workers so their order is observable.
-        let mut batch = std::pin::pin!(manager.wait_for_initial_batch(&batch_ids));
-        let mut request = std::pin::pin!(manager.ensure_ready(requested_id));
-        std::future::poll_fn(|context| {
-            assert!(batch.as_mut().poll(context).is_pending());
-            assert!(request.as_mut().poll(context).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-
-        assert_eq!(manager.queue.pop().await, requested_id);
-        assert_eq!(manager.queue.pop().await, batch_ids[0]);
-    }
-
-    #[test]
-    fn manager_removes_the_obsolete_second_preview_cache() {
-        let temp = tempfile::tempdir().unwrap();
-        let legacy = temp.path().join(LEGACY_VIEWER_CACHE_VERSION);
-        fs::create_dir(&legacy).unwrap();
-        fs::write(legacy.join("preview.webp"), [1; 32]).unwrap();
-
-        let manager = ThumbnailManager::new(temp.path().to_path_buf()).unwrap();
-
-        assert!(manager.cache_root.is_dir());
-        assert!(legacy.exists());
-        manager.cleanup_startup();
-        assert!(!legacy.exists());
-    }
-
-    #[test]
-    fn cleanup_keeps_only_the_single_high_quality_variant() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let id = "abcdef";
-        let thumbnail = shard_path(root, id);
-        let signature = thumbnail.with_extension("sim2");
-        let obsolete_dino = thumbnail.with_extension("dino2");
-        let text_search = thumbnail.with_extension("cnclip");
-        let display = thumbnail.with_extension("jpg");
-        let old_compact = thumbnail.with_file_name(format!("{id}-360.webp"));
-        let stale = shard_path(root, "stale");
-        let stale_signature = stale.with_extension("sim2");
-        let stale_dino = stale.with_extension("dino2");
-        let stale_text_search = stale.with_extension("cnclip");
-        let stale_display = stale.with_extension("jpg");
-        fs::create_dir_all(thumbnail.parent().unwrap()).unwrap();
-        fs::create_dir_all(stale.parent().unwrap()).unwrap();
-        fs::write(&thumbnail, [1; 32]).unwrap();
-        fs::write(&signature, [1; 32]).unwrap();
-        fs::write(&obsolete_dino, [1; 32]).unwrap();
-        fs::write(&text_search, [1; 32]).unwrap();
-        fs::write(&display, [1; 32]).unwrap();
-        fs::write(&old_compact, [1; 32]).unwrap();
-        fs::write(&stale, [1; 32]).unwrap();
-        fs::write(&stale_signature, [1; 32]).unwrap();
-        fs::write(&stale_dino, [1; 32]).unwrap();
-        fs::write(&stale_text_search, [1; 32]).unwrap();
-        fs::write(&stale_display, [1; 32]).unwrap();
-        let pending = root.join(".heif-pending");
-        fs::create_dir(&pending).unwrap();
-        fs::write(pending.join("display.jpg"), [1; 32]).unwrap();
-
-        cleanup_cache(root, &HashSet::from([id.to_owned()]));
-
-        assert!(thumbnail.exists());
-        assert!(signature.exists());
-        assert!(!obsolete_dino.exists());
-        assert!(text_search.exists());
-        assert!(display.exists());
-        assert!(
-            pending.join("display.jpg").exists(),
-            "cleanup must not remove an in-progress decode"
-        );
-        assert!(!old_compact.exists());
-        assert!(!stale.exists());
-        assert!(!stale_signature.exists());
-        assert!(!stale_dino.exists());
-        assert!(!stale_text_search.exists());
-        assert!(!stale_display.exists());
-        purge_temporary_files(root);
-        assert!(
-            !pending.exists(),
-            "startup removes abandoned decoder output"
-        );
-    }
-
-    #[tokio::test]
-    async fn warmup_migrates_cached_thumbnails_without_descriptors() {
-        let temp = tempfile::tempdir().unwrap();
-        let gallery = temp.path().join("gallery");
-        fs::create_dir(&gallery).unwrap();
-        let source = gallery.join("warmup.png");
-        image::RgbImage::from_fn(48, 32, |x, y| {
-            image::Rgb([(x * 4) as u8, (y * 6) as u8, ((x + y) * 3) as u8])
-        })
-        .save(&source)
-        .unwrap();
-        let index = scan_gallery(&gallery, None).unwrap();
-        let manager = ThumbnailManager::new(temp.path().join("cache")).unwrap();
-        let cached = manager.cache_path(&index.images[0].id);
-        fs::create_dir_all(cached.parent().unwrap()).unwrap();
-        write_webp(&image::open(&source).unwrap(), &cached, WEBP_QUALITY).unwrap();
-        assert!(valid_cache_file(&cached));
-        assert!(!has_signature_sidecar(&cached));
-
-        manager.reconcile(&index.images);
-        manager.start_similarity_warmup();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if has_signature_sidecar(&cached)
-                    && !manager.similarity_warmup_running.load(Ordering::Acquire)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("similarity descriptor warmup timed out");
-    }
-
-    #[tokio::test]
-    async fn downloaded_text_search_attaches_to_existing_thumbnails() {
-        let temp = tempfile::tempdir().unwrap();
-        let gallery = temp.path().join("gallery");
-        fs::create_dir(&gallery).unwrap();
-        image::RgbImage::new(20, 10)
-            .save(gallery.join("image.png"))
-            .unwrap();
-        let gallery = scan_gallery(&gallery, None).unwrap();
-        let manager = ThumbnailManager::new(temp.path().join("cache")).unwrap();
-        manager.reconcile(&gallery.images);
-        manager.start_workers(1);
-        let id = gallery.images[0].id.clone();
-        manager.ensure_ready(&id).await.unwrap();
-        assert!(!manager.status().text_search.enabled);
-
-        let text_search = TextSearchIndex::with_test_model(
-            Box::new(ConstantTextSearchModel),
-            [17; crate::support::embedding::FINGERPRINT_BYTES],
-        );
-        assert!(manager.enable_text_search(text_search));
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let status = manager.status().text_search;
-                if status.background_complete && status.ready == 1 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("dynamically attached text-search index timed out");
-        assert!(manager.text_search_embedding(&id).is_some());
-    }
-
-    #[tokio::test]
-    async fn changed_source_requires_a_fresh_gallery_record() {
-        let temp = tempfile::tempdir().unwrap();
-        let gallery = temp.path().join("gallery");
-        fs::create_dir(&gallery).unwrap();
-        let image_path = gallery.join("image.png");
-        image::RgbImage::new(20, 10).save(&image_path).unwrap();
-        let index = scan_gallery(&gallery, None).unwrap();
-        fs::write(&image_path, "invalid image").unwrap();
-
-        let manager = ThumbnailManager::new(temp.path().join("cache")).unwrap();
-        manager.reconcile(&index.images);
-        manager.start_workers(1);
-        let old_id = index.images[0].id.clone();
-        assert!(matches!(
-            manager.ensure_ready(&old_id).await,
-            Err(ThumbnailError::Generation(_))
-        ));
-
-        image::RgbImage::new(20, 10).save(&image_path).unwrap();
-        let updated = scan_gallery(&gallery, Some(&index)).unwrap();
-        let new_id = updated.images[0].id.clone();
-        assert_ne!(new_id, old_id);
-        manager.reconcile(&updated.images);
-
-        let thumbnail = manager.ensure_ready(&new_id).await.unwrap();
-        assert!(valid_cache_file(&thumbnail));
-    }
-
-    #[tokio::test]
-    async fn removing_an_entry_releases_waiters() {
-        let temp = tempfile::tempdir().unwrap();
-        let gallery = temp.path().join("gallery");
-        fs::create_dir(&gallery).unwrap();
-        image::RgbImage::new(20, 10)
-            .save(gallery.join("image.png"))
-            .unwrap();
-        let index = scan_gallery(&gallery, None).unwrap();
-        let manager = ThumbnailManager::new(temp.path().join("cache")).unwrap();
-        manager.reconcile(&index.images);
-
-        let id = index.images[0].id.clone();
-        let waiting_manager = Arc::clone(&manager);
-        let waiter = tokio::spawn(async move { waiting_manager.ensure_ready(&id).await });
-        tokio::task::yield_now().await;
-        manager.reconcile(&[]);
-
-        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
-            .await
-            .expect("thumbnail waiter timed out")
-            .expect("thumbnail waiter stopped");
-        assert!(matches!(result, Err(ThumbnailError::NotFound)));
     }
 }

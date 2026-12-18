@@ -3,6 +3,7 @@ import { memo } from "react";
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -148,7 +149,7 @@ export const JustifiedGallery = memo(function JustifiedGallery({
         resizeAnchorRef.current
         || performance.now() < resizeGuardUntilRef.current
       ) return;
-      stableViewportAnchorRef.current = captureGalleryViewportAnchor(gallery);
+      stableViewportAnchorRef.current = captureScrollAnchor(gallery);
     };
     const scheduleViewportAnchor = () => {
       if (frame) return;
@@ -200,6 +201,8 @@ export const JustifiedGallery = memo(function JustifiedGallery({
     timelineNavigation, onDateChange, timelineOffset, timelineTotal);
   const visibleItems = useGalleryWindow(ref, layout.items,
     preserveViewport ? restoreAnchor ?? resizeAnchorRef.current : null, anchorImageId, navigationIndex);
+  const captureScrollAnchor = useEffectEvent((gallery: HTMLElement) =>
+    captureGalleryViewportAnchor(gallery, false, visibleItems));
   const selectionItems = useMemo(() => layout.items.map(({ image, style }) => ({
     id: image.id, left: Number(style.left), top: Number(style.top),
     width: Number(style.width), height: Number(style.height),
@@ -396,9 +399,9 @@ const ImageCard = memo(function ImageCard({
           <ImageIcon size={24} />
         </span>
       ) : null}
-      {loaded && !selecting && (isLiveImage(image) || isAnimatedImage(image) || image.video) && <MediaPreview image={image} />}
+      {loaded && !selecting && !image.video && (isLiveImage(image) || isAnimatedImage(image)) && <MediaPreview image={image} />}
       {image.video && <VideoBadge video={image.video} />}
-      <button type="button" className="photo-card-open" aria-label={`${image.video ? "播放" : "查看"} ${image.name}${isAnimatedImage(image) ? "，GIF 动图" : isLiveImage(image) ? "，live 动态" : ""}`} aria-haspopup="dialog" />
+      <button type="button" className="photo-card-open" aria-label={`查看 ${image.name}${isAnimatedImage(image) ? "，GIF 动图" : isLiveImage(image) ? "，live 动态" : ""}`} aria-haspopup="dialog" />
       {favorite && <span className="photo-card-favorite" aria-label="已收藏"><Heart size={13} fill="currentColor" /></span>}
       {onSelect && <button type="button" className="photo-card-select" role="checkbox" aria-checked={selected}
         aria-label={`${selected ? "取消选择" : "选择"} ${image.name}`} title={`${selected ? "取消选择" : "选择"}（按住选择球滑动可多选）`} disabled={selectionDisabled}

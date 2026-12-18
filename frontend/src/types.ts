@@ -20,9 +20,8 @@ export interface GalleryImage {
   height: number;
   date?: string;
   motion?: string;
+  companionName?: string;
   video?: VideoMetadata;
-  playback?: string;
-  preview?: string;
   display?: string;
   cloud?: boolean;
   originalSize?: number;
@@ -39,6 +38,7 @@ export interface VideoMetadata {
 export type ImageCardAction = "view" | "details" | "similar" | "slideshow";
 
 export interface ImagesPage {
+  filenameFallback?: boolean;
   items: GalleryImage[];
   total: number;
   offset: number;
@@ -86,7 +86,6 @@ export interface ThumbnailStatus {
   failed: number;
   initialBatchReady: boolean;
   backgroundComplete: boolean;
-  videos?: { playback: BackgroundJobStatus; preview: BackgroundJobStatus };
   textSearch: {
     enabled: boolean;
     total: number;

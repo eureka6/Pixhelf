@@ -1,6 +1,6 @@
 # 部署与维护
 
-推荐使用 **Docker Compose**，支持 Linux **amd64 / arm64**。镜像已包含搜索模型和视频组件。
+推荐使用 **Docker Compose**，支持 Linux **amd64 / arm64**。镜像已包含 SigLIP 2 Base 搜索模型和视频组件。
 
 ## Docker Compose 部署
 
@@ -59,11 +59,13 @@ services:
 
 | 变量 | 作用 |
 | --- | --- |
-| `PIXHELF_TEXT_SEARCH_MODEL` | 设为 `false` 关闭自然语言搜索；Docker 默认使用镜像内的模型 |
+| `PIXHELF_TEXT_SEARCH_MODEL` | `false` 关闭 SigLIP 2 语义检索，`true` 自动下载，也可指定含 `model.safetensors` 和 `tokenizer.json` 的目录。Docker 默认使用镜像内的模型。 |
 | `PIXHELF_WORKERS` | 后台并发数，1–16；默认根据 CPU 数量选择 |
 | `PIXHELF_SCAN_INTERVAL` | 扫描间隔，2–3600 秒；默认 10 秒 |
 | `PIXHELF_PUBLIC_URL` | 对外访问的 HTTP / HTTPS 源地址，如 `https://photos.example.com` |
 | `PIXHELF_TRUSTED_PROXIES` | 可信反向代理的 IP 网段，多个 CIDR 用逗号分隔 |
+
+内存紧张时，可先将 `PIXHELF_WORKERS` 设为 `1` 或 `2`，减少并发生成缩略图的开销。只需要文件名搜索时，可将 `PIXHELF_TEXT_SEARCH_MODEL` 设为 `"false"`，跳过语义模型加载和索引。该设置保留镜像内的模型文件。空闲回收和监测方法见[服务端内存](PERFORMANCE.md#服务端内存)。
 
 修改访问端口时调整 Compose 的端口映射，例如 `8080:3002`。完整参数以当前程序帮助为准：
 

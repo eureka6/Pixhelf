@@ -13,9 +13,10 @@ type VideoEpisodesProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSelect: (image: GalleryImage) => void;
+  panelNavigation: string;
 };
 
-export function VideoEpisodes({ images, activeId, hasMore, loadingMore, open, onOpenChange, onSelect }: VideoEpisodesProps) {
+export function VideoEpisodes({ images, activeId, hasMore, loadingMore, open, onOpenChange, onSelect, panelNavigation }: VideoEpisodesProps) {
   const ref = useRef<HTMLDivElement>(null);
   const episodes = [...new Map(images.filter(image => image.video).map(image => [image.id, image])).values()];
   useLayoutEffect(() => {
@@ -30,7 +31,7 @@ export function VideoEpisodes({ images, activeId, hasMore, loadingMore, open, on
     ref.current?.closest(".video-episodes-menu")?.querySelector<HTMLElement>(".toolbar-popover-trigger")?.focus({ preventScroll: true });
   };
 
-  return <ToolbarPopover id="video-episodes" open={open} onOpenChange={onOpenChange}
+  return <ToolbarPopover id="video-episodes" open={open} onOpenChange={onOpenChange} outsidePointerDownIgnore={panelNavigation}
     icon={<ListIcon size={22} strokeWidth={1.7} />} openLabel="剧集" closeLabel="收起剧集" panelLabel="剧集"
     rootClassName="video-episodes-menu" triggerClassName="video-control video-episodes-toggle" panelClassName="video-episodes-panel">
     <div className="video-episodes-heading"><span>剧集</span><span>{episodes.length}{hasMore ? "+" : ""}{loadingMore && <LoaderCircle size={14} className="spin" />}</span></div>
@@ -47,8 +48,8 @@ export function VideoEpisodes({ images, activeId, hasMore, loadingMore, open, on
     }}>
       {episodes.map((episode, index) => <button key={episode.id} type="button" role="menuitemradio"
         aria-checked={episode.id === activeId} title={episode.name} onClick={() => {
-          close();
-          if (episode.id !== activeId) onSelect(episode);
+          if (episode.id === activeId) close();
+          else onSelect(episode);
         }}>
         <span className="video-episode-cover">
           <Play size={22} strokeWidth={1.3} />

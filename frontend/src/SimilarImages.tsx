@@ -81,9 +81,9 @@ const SimilarImageCard = memo(function SimilarImageCard({
           <ImageIcon size={24} />
         </span>
       )}
-      {loaded && (isLiveImage(image) || isAnimatedImage(image) || image.video) && <MediaPreview image={image} />}
+      {loaded && !image.video && (isLiveImage(image) || isAnimatedImage(image)) && <MediaPreview image={image} />}
       {image.video && <VideoBadge video={image.video} />}
-      <button type="button" className="photo-card-open" aria-label={`${image.video ? "播放推荐视频" : "查看推荐图片"} ${image.name}${isAnimatedImage(image) ? "，GIF 动图" : isLiveImage(image) ? "，live 动态" : ""}`} aria-haspopup="dialog" />
+      <button type="button" className="photo-card-open" aria-label={`${image.video ? "查看推荐视频" : "查看推荐图片"} ${image.name}${isAnimatedImage(image) ? "，GIF 动图" : isLiveImage(image) ? "，live 动态" : ""}`} aria-haspopup="dialog" />
       <ImageCardActions image={image} selected={selectedIds?.has(image.id)} onAction={handleAction} onSelect={onSelect ? () => onSelect(image) : undefined} selectionDisabled={selectionActions?.disabled} selectionActions={selectionActions} />
     </figure>
   );

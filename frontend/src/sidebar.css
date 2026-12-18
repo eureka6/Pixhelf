@@ -83,6 +83,7 @@
 
 .app-shell[data-sidebar-collapsed="true"] .desktop-sidebar {
   transform: translate3d(-100%, 0, 0);
+  box-shadow: none;
   pointer-events: none;
   transition-duration: 120ms;
 }

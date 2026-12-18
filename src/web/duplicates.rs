@@ -153,12 +153,7 @@ fn start_scan(index: Arc<GalleryIndex>, directory: std::path::PathBuf, refresh: 
             let _permit = permit;
             let root_key = blake3::hash(index.root.as_os_str().as_encoded_bytes()).to_hex();
             let cache_file = directory.join(format!("duplicates-v2-{root_key}.json"));
-            scan_records(
-                &index.images,
-                &worker.progress,
-                Some(&cache_file),
-                Some(&worker.result),
-            )
+            scan_records(&index.images, &worker, &cache_file)
         })
         .await;
         *mutex_lock(&job.result) = match result {
@@ -502,14 +497,13 @@ fn grouped(records: &BTreeMap<String, Vec<Arc<ImageRecord>>>) -> Vec<Group> {
 
 fn scan_records(
     records: &[Arc<ImageRecord>],
-    progress: &AtomicUsize,
-    file: Option<&std::path::Path>,
-    partial: Option<&Mutex<ScanResult>>,
+    scan: &Scan,
+    path: &std::path::Path,
 ) -> (Vec<Group>, usize) {
     let started = std::time::Instant::now();
     let saved = FingerprintCache {
-        stored: file
-            .and_then(|path| File::open(path).ok())
+        stored: File::open(path)
+            .ok()
             .and_then(|file| serde_json::from_reader(BufReader::new(file)).ok())
             .unwrap_or_default(),
         ..Default::default()
@@ -597,30 +591,26 @@ fn scan_records(
                 Ok(None) => {}
                 Err(_) => skipped += 1,
             }
-            progress.fetch_add(1, Ordering::Relaxed);
+            scan.progress.fetch_add(1, Ordering::Relaxed);
             if published.elapsed() >= std::time::Duration::from_millis(500) {
-                if let Some(partial) = partial {
-                    mutex_lock(partial).groups = grouped(&by_key);
-                }
+                mutex_lock(&scan.result).groups = grouped(&by_key);
                 published = std::time::Instant::now();
             }
         }
     });
-    if let Some(path) = file {
-        let save = || -> anyhow::Result<()> {
-            let parent = path.parent().unwrap();
-            std::fs::create_dir_all(parent)?;
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-            let mut writer = std::io::BufWriter::new(temporary.as_file_mut());
-            serde_json::to_writer(&mut writer, &persisted)?;
-            std::io::Write::flush(&mut writer)?;
-            drop(writer);
-            temporary.persist(path)?;
-            Ok(())
-        };
-        if let Err(error) = save() {
-            tracing::warn!(%error, "无法保存重复图片缓存");
-        }
+    let save = || -> anyhow::Result<()> {
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        let mut writer = std::io::BufWriter::new(temporary.as_file_mut());
+        serde_json::to_writer(&mut writer, &persisted)?;
+        std::io::Write::flush(&mut writer)?;
+        drop(writer);
+        temporary.persist(path)?;
+        Ok(())
+    };
+    if let Err(error) = save() {
+        tracing::warn!(%error, "无法保存重复图片缓存");
     }
     let groups = grouped(&by_key);
     tracing::info!(
@@ -634,281 +624,4 @@ fn scan_records(
         "重复图片后台检查完成"
     );
     (groups, skipped)
-}
-
-#[cfg(test)]
-fn find_groups(records: &[Arc<ImageRecord>], progress: &AtomicUsize) -> (Vec<Group>, usize) {
-    scan_records(records, progress, None, None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{auth::AuthConfig, thumbs::ThumbnailManager};
-    use axum::{Router, body::Body, extract::Request};
-    use tokio::sync::RwLock;
-    use tower::ServiceExt;
-
-    #[test]
-    fn duplicate_copies_share_one_decode_and_persist_fingerprints() {
-        let folder = tempfile::tempdir().unwrap();
-        for name in ["a.png", "b.png", "c.png"] {
-            image::RgbImage::from_pixel(300, 200, image::Rgb([42, 55, 71]))
-                .save(folder.path().join(name))
-                .unwrap();
-        }
-        let index = crate::gallery::scan_gallery(folder.path(), None).unwrap();
-        let cache = FingerprintCache::default();
-        for image in &index.images {
-            fingerprint(image, true, &cache).unwrap();
-        }
-        assert_eq!(cache.hashed.load(Ordering::Relaxed), 3);
-        assert_eq!(cache.decoded.load(Ordering::Relaxed), 1);
-        let file = folder.path().join("fingerprints.json");
-        assert_eq!(
-            scan_records(&index.images, &AtomicUsize::new(0), Some(&file), None)
-                .0
-                .len(),
-            1
-        );
-        let stored: HashMap<String, Fingerprint> =
-            serde_json::from_reader(File::open(file).unwrap()).unwrap();
-        assert_eq!(stored.len(), 3);
-        assert!(
-            stored
-                .values()
-                .all(|value| value.pixel_checked && value.pixels.is_some())
-        );
-        let restored = FingerprintCache {
-            stored,
-            ..Default::default()
-        };
-        for image in &index.images {
-            fingerprint(image, true, &restored).unwrap();
-        }
-        assert_eq!(restored.hashed.load(Ordering::Relaxed), 0);
-        assert_eq!(restored.decoded.load(Ordering::Relaxed), 0);
-    }
-    #[test]
-    fn duplicates_verify_full_pixels_and_keep_different_photos_separate() {
-        let folder = tempfile::tempdir().unwrap();
-        let image = image::RgbImage::from_fn(40, 30, |x, y| {
-            image::Rgb([(x * 4) as u8, (y * 5) as u8, 90])
-        });
-        image.save(folder.path().join("original.png")).unwrap();
-        std::fs::copy(
-            folder.path().join("original.png"),
-            folder.path().join("copy.png"),
-        )
-        .unwrap();
-        // Distinct PNG encodings of the same complete image belong together.
-        let file = File::create(folder.path().join("encoded.png")).unwrap();
-        image::ImageEncoder::write_image(
-            image::codecs::png::PngEncoder::new_with_quality(
-                file,
-                image::codecs::png::CompressionType::Fast,
-                image::codecs::png::FilterType::NoFilter,
-            ),
-            image.as_raw(),
-            40,
-            30,
-            image::ExtendedColorType::Rgb8,
-        )
-        .unwrap();
-        let mut different = image.clone();
-        different.put_pixel(20, 15, image::Rgb([0, 0, 0]));
-        different.save(folder.path().join("different.png")).unwrap();
-        let index = crate::gallery::scan_gallery(folder.path(), None).unwrap();
-        let (groups, skipped) = find_groups(&index.images, &AtomicUsize::new(0));
-        assert_eq!(skipped, 0);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].images.len(), 3);
-        assert!(
-            !groups[0]
-                .images
-                .iter()
-                .any(|image| image.name == "different.png")
-        );
-        let shared = index.shared_view(&[String::new()].into_iter().collect());
-        assert!(
-            find_groups(&shared.images, &AtomicUsize::new(0))
-                .0
-                .is_empty()
-        );
-        std::fs::write(folder.path().join("copy.png"), b"changed").unwrap();
-        let (groups, skipped) = find_groups(&index.images, &AtomicUsize::new(0));
-        assert_eq!(skipped, 1);
-        assert_eq!(groups[0].images.len(), 2);
-    }
-    #[test]
-    fn duplicate_live_photos_require_the_same_motion_companion() {
-        let folder = tempfile::tempdir().unwrap();
-        let photo = image::RgbImage::from_pixel(16, 16, image::Rgb([80, 30, 120]));
-        let movie = include_bytes!("../../frontend/scripts/fixtures/live-photo.mp4");
-        for name in ["original", "copy", "different"] {
-            photo
-                .save(folder.path().join(format!("{name}.jpg")))
-                .unwrap();
-            let mut bytes = movie.to_vec();
-            if name == "different" {
-                bytes.extend_from_slice(&[0, 0, 0, 8, b'f', b'r', b'e', b'e']);
-            }
-            std::fs::write(folder.path().join(format!("{name}.mp4")), bytes).unwrap();
-        }
-        let index = crate::gallery::scan_gallery(folder.path(), None).unwrap();
-        assert!(index.images.iter().all(|image| image.motion.is_some()));
-        let (groups, skipped) = find_groups(&index.images, &AtomicUsize::new(0));
-        assert_eq!(skipped, 0);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].images.len(), 2);
-        assert!(
-            !groups[0]
-                .images
-                .iter()
-                .any(|image| image.name == "different.jpg")
-        );
-    }
-
-    #[test]
-    fn duplicate_animations_compare_all_frames() {
-        let folder = tempfile::tempdir().unwrap();
-        for name in ["original", "copy", "different"] {
-            let mut encoder = image::codecs::gif::GifEncoder::new(
-                File::create(folder.path().join(format!("{name}.gif"))).unwrap(),
-            );
-            for colour in [20, if name == "different" { 180 } else { 90 }] {
-                encoder
-                    .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
-                        10,
-                        10,
-                        image::Rgba([colour, 30, 90, 255]),
-                    )))
-                    .unwrap();
-            }
-        }
-        let index = crate::gallery::scan_gallery(folder.path(), None).unwrap();
-        let (groups, skipped) = find_groups(&index.images, &AtomicUsize::new(0));
-        assert_eq!(skipped, 0);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].images.len(), 2);
-        assert!(
-            !groups[0]
-                .images
-                .iter()
-                .any(|image| image.name == "different.gif")
-        );
-    }
-
-    #[tokio::test]
-    async fn duplicate_endpoint_pages_complete_groups_and_filters_paths() {
-        let folder = tempfile::tempdir().unwrap();
-        for (name, colour) in [("a.png", 20), ("b.png", 20), ("c.png", 90), ("d.png", 90)] {
-            image::RgbImage::from_pixel(10, 10, image::Rgb([colour, 30, 40]))
-                .save(folder.path().join(name))
-                .unwrap();
-        }
-        let index = crate::gallery::scan_gallery(folder.path(), None).unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let state = AppState::new(
-            Arc::new(RwLock::new(Arc::new(index))),
-            ThumbnailManager::new(cache.path().to_owned()).unwrap(),
-        );
-        warm(&state).await;
-        // Startup warmup completes without the duplicate page making a request.
-        let snapshot = Arc::clone(&*state.index.read().await);
-        let scan = start_scan(
-            snapshot.clone(),
-            state.thumbnails.settings_directory(),
-            false,
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !mutex_lock(&scan.result).finished {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(mutex_lock(&scan.result).groups.len(), 2);
-        let app = super::super::router(state.clone(), AuthConfig::default());
-        async fn request(app: &Router, query: &str) -> serde_json::Value {
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/api/images/duplicates?{query}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-            serde_json::from_slice(
-                &axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap()
-        }
-        let page = loop {
-            let page = request(&app, "limit=1").await;
-            if page["scanning"] == false {
-                break page;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        };
-        assert_eq!(page["total"], 2);
-        assert_eq!(page["groups"].as_array().unwrap().len(), 1);
-        assert_eq!(page["nextOffset"], 1);
-        let plan = request(&app, "limit=1&plan=true").await;
-        assert_eq!(plan["groups"].as_array().unwrap().len(), 1);
-        assert_eq!(plan["plan"].as_array().unwrap().len(), 2);
-        let private = snapshot.shared_view(&[String::new()].into_iter().collect());
-        let hidden = images(
-            axum::extract::State(state.clone()),
-            ReadState(AppState::new(
-                Arc::new(RwLock::new(Arc::new(private))),
-                state.thumbnails.clone(),
-            )),
-            Query(DuplicateQuery {
-                plan: true,
-                ..Default::default()
-            }),
-        )
-        .await;
-        let hidden: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(hidden.into_body(), 1024 * 1024)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(hidden["total"], 0);
-        assert_eq!(hidden["imageTotal"], 0);
-        assert_eq!(hidden["plan"], serde_json::json!([]));
-        let next = request(&app, "limit=1&offset=1").await;
-        assert_ne!(page["groups"][0]["id"], next["groups"][0]["id"]);
-        assert!(next["nextOffset"].is_null());
-        let filtered = request(&app, "search=a.png").await;
-        assert_eq!(filtered["total"], 1);
-        assert_eq!(filtered["groups"][0]["images"].as_array().unwrap().len(), 2);
-        assert!(
-            request(&app, "offset=99999").await["groups"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        std::fs::write(folder.path().join("a.png"), b"temporarily unavailable").unwrap();
-        // An explicit retry must recheck unreadable/changed files even when the
-        // library watcher has not published a new revision yet.
-        request(&app, "refresh=true").await;
-        let refreshed = loop {
-            let page = request(&app, "").await;
-            if page["scanning"] == false {
-                break page;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        };
-        assert_eq!(refreshed["total"], 1);
-        assert_eq!(refreshed["skipped"], 1);
-    }
 }

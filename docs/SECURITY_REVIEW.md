@@ -29,7 +29,7 @@
 
 `candle-core 0.9.2` 依赖 `zip ^7.2.0`，因此仍命中 [RUSTSEC-2026-0367](https://rustsec.org/advisories/RUSTSEC-2026-0367.html)、[0368](https://rustsec.org/advisories/RUSTSEC-2026-0368.html)、[0369](https://rustsec.org/advisories/RUSTSEC-2026-0369.html) 三条解压公告。不能声称 Rust 依赖审计已清零。
 
-项目在 `src/text_search/model.rs` 中使用 `VarBuilder::from_mmaped_safetensors` 加载模型，没有调用 Candle 的 Pickle / ZIP 模型加载器；Candle 自身的 ZIP 读取也没有调用公告涉及的 `extract()`。本次代码检查未找到这些解压漏洞的可达调用路径。
+SigLIP 2 使用 `VarBuilder::from_mmaped_safetensors` 加载权重。Candle 自身的 ZIP 读取路径未调用公告涉及的 `extract()`。本次代码检查未找到这些解压漏洞的可达调用路径。 [SigLIP 2 模型加载](../src/text_search/siglip.rs)
 
 截至检查日，crates.io 上最新稳定版 `candle-core 0.11.0` 仍依赖 `zip ^8.6.0`，公告给出的修复版本是 ZIP 9，因此直接升级 Candle 不能消除这些告警。后续应跟进 Candle 对 ZIP 9 的支持；如增加 ZIP 解压或更改模型格式，需重新评估。
 
@@ -48,7 +48,5 @@
 
 - `npm audit --package-lock-only`：0 个漏洞。
 - 升级后的 OSV 锁文件查询：422 个包版本，剩余 4 条记录，即旧 ZIP 的 3 条公告和 `paste` 的停止维护提示。
-- `npm --prefix frontend run build`：TypeScript 检查及 Vite 构建通过。
-- `node frontend/scripts/pack-assets.mjs frontend/dist/assets target/frontend-packed`：资源打包通过。
-- `PIXHELF_SKIP_FRONTEND_BUILD=1 cargo test --locked`：182 通过，0 失败，5 个依赖联网下载或额外媒体夹具的测试忽略。
+- 审查时的网页构建及资源打包通过。当时的测试通过 182 项，忽略 5 项依赖联网下载或额外媒体的用例。当前版本的验收流程见[开发指南](DEVELOPMENT.md)。
 - `cargo fmt --all -- --check`、`git diff --check`：通过。

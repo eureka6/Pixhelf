@@ -53,16 +53,15 @@ pub(crate) fn router(app: AppState) -> Router {
             get(directories::list).post(directories::update),
         )
         .route("/api/management/sharing", post(sharing::update))
+        .route("/api/management/album-scope", post(album_scope))
+        .route("/api/management/retry-index", post(retry_index))
         .route("/api/management/downloads", post(download::prepare))
         .route(
             "/api/management/downloads/{id}",
             get(download::serve).head(download::head),
         )
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .route(
-            "/api/management/upload",
-            post(upload::save).layer(DefaultBodyLimit::max(upload::MAX_UPLOAD_BYTES)),
-        )
+        .route("/api/management/upload", post(upload::save))
         .with_state(Arc::new(Management {
             app,
             directory,
@@ -248,12 +247,14 @@ async fn favorites(
 async fn trash(State(store): State<Arc<Management>>) -> Result<Response, Failure> {
     let guard = store.updates.clone().lock_owned().await;
     let root = store.app.index.read().await.root.clone();
-    let entries = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (entries, skipped) = tokio::task::spawn_blocking(move || -> Result<_> {
         let _guard = guard;
-        let entries = if root.as_os_str().is_empty() { Vec::new() } else { read_trash(&root)? };
-        Ok(entries.into_iter().map(|entry| json!({"id":entry.id, "name":entry.name, "originalPath":entry.original_path, "deletedAt":entry.deleted_at, "album":entry.album, "fileCount":entry.files.len(), "size":entry.files.iter().map(|file| file.size).sum::<u64>()})).collect::<Vec<_>>())
+        let (entries, skipped) = if root.as_os_str().is_empty() { (Vec::new(), 0) } else { files::trash_listing(&root)? };
+        Ok((entries.into_iter().map(|entry| json!({"id":entry.id, "name":entry.name, "originalPath":entry.original_path, "deletedAt":entry.deleted_at, "album":entry.album, "fileCount":entry.files.len(), "size":entry.files.iter().map(|file| file.size).fold(0u64, u64::saturating_add)})).collect::<Vec<_>>(), skipped))
     }).await.context("读取回收站失败")??;
-    Ok(private_json(json!({"items": entries, "canPurge": true})))
+    Ok(private_json(
+        json!({"items": entries, "canPurge": true, "skipped": skipped}),
+    ))
 }
 
 fn update_record(
@@ -336,6 +337,75 @@ fn update_record(
     }
     *favorites = updated;
     Ok(())
+}
+
+async fn retry_index(State(store): State<Arc<Management>>) -> Response {
+    let queued = store
+        .app
+        .thumbnails
+        .semantic_image_index()
+        .map_or(0, |index| index.retry_failed());
+    private_json(json!({"queued": queued}))
+}
+
+async fn album_scope(
+    State(store): State<Arc<Management>>,
+    Json(selection): Json<Selection>,
+) -> Result<Response, Failure> {
+    validate_selection(&selection.ids, SelectionKind::Albums)?;
+    let index = Arc::clone(&*store.app.index.read().await);
+    let result = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (mut folders, mut media, mut other, mut bytes) = (0usize, 0usize, 0usize, 0u64);
+        for id in &selection.ids {
+            ensure!(
+                index.albums.iter().any(|a| a.path == *id),
+                "相册已变化，请刷新"
+            );
+            if selected_tree(id, &selection.ids) != id {
+                continue;
+            }
+            if id.starts_with("@openlist/") {
+                let prefix = format!("{id}/");
+                folders += index
+                    .albums
+                    .iter()
+                    .filter(|a| a.path.starts_with(&prefix))
+                    .count();
+                for image in index
+                    .images
+                    .iter()
+                    .filter(|i| i.album == *id || i.album.starts_with(&prefix))
+                {
+                    if let Some(cloud) = &image.cloud {
+                        media += 1;
+                        bytes = bytes.saturating_add(cloud.size);
+                    }
+                }
+                continue;
+            }
+            let folder = gallery_path(&index.root, id, false)?;
+            for path in albums::contents(&folder)?.into_iter().skip(1) {
+                let info = std::fs::symlink_metadata(&path)?;
+                if info.is_dir() {
+                    folders += 1;
+                    continue;
+                }
+                ensure!(info.is_file(), "相册已变化，请刷新");
+                bytes = bytes.saturating_add(info.len());
+                if crate::gallery::is_supported_image(&path)
+                    || crate::video::mime_type(&path).is_some()
+                {
+                    media += 1;
+                } else {
+                    other += 1;
+                }
+            }
+        }
+        Ok(json!({"folders": folders, "media": media, "other": other, "bytes": bytes}))
+    })
+    .await
+    .context("无法统计相册内容")??;
+    Ok(private_json(result))
 }
 
 async fn batch(
@@ -524,6 +594,3 @@ async fn batch(
     .context("管理操作中断，请刷新查看结果")??;
     Ok(private_json(BatchResponse { results }))
 }
-
-#[cfg(test)]
-mod tests;

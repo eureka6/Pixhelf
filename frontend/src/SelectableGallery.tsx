@@ -134,10 +134,12 @@ function SelectionDialog({ kind, images, busy, onClose, onConfirm }: {
 }) {
   const dialog = useModalDialog(onClose, { dismissible: !busy });
   const [destination, setDestination] = useState<string | null>(null);
+  const companions = images.flatMap(image => image.companionName ? [image.companionName] : []);
   const label = kind === "move" ? "移动" : kind === "copy" ? "复制" : "移入回收站";
   return <dialog {...dialog} className="selection-dialog" aria-labelledby="selection-dialog-title">
     <header><h2 id="selection-dialog-title">{label}{kind !== "trash" && "到目录"}</h2><button type="button" aria-label="关闭管理对话框" disabled={busy} onClick={onClose}><X size={20} /></button></header>
-    <p className="selection-summary">{`${images.length} 项${images.some(image => image.motion) ? " · 含 Live Photo 配套视频" : ""}`}</p>
+    <p className="selection-summary">{`${images.length} 项${companions.length ? ` · 另含 ${companions.length} 个配套视频` : ""}`}</p>
+    {companions.length > 0 && <details><summary>查看配套视频</summary><ul>{companions.map((name, i) => <li key={i}>{name}</li>)}</ul></details>}
     {kind !== "trash" ? <>
       <DirectoryTree value={destination} onChange={setDestination} disabled={busy} label="目标目录" />
       <div className="selection-destination" title={destination ?? undefined}><FolderInput size={15} /><span>{destination === null ? "选择目标目录" : destination || "图库根目录"}</span></div>

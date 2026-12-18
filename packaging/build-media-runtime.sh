@@ -25,8 +25,7 @@ download() {
   media_sha="$3"
   media_archive="$media_cache/sources/$media_name"
   if ! printf '%s  %s\n' "$media_sha" "$media_archive" | sha256sum --check --status 2>/dev/null; then
-    sh "$(dirname "$0")/time-command.sh" "Download $media_name" \
-      curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --silent --show-error \
+    curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --silent --show-error \
       "$media_url" -o "$media_archive.part"
     printf '%s  %s\n' "$media_sha" "$media_archive.part" | sha256sum --check --status
     mv "$media_archive.part" "$media_archive"

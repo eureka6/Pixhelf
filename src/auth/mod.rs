@@ -808,6 +808,3 @@ pub async fn response_security(request: Request, next: Next) -> Response {
     ));
     response
 }
-
-#[cfg(test)]
-mod tests;

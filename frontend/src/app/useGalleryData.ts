@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getGallery, getImages, getStatus, takeInitialBootstrap } from "../api";
+import { captureGalleryViewportAnchor } from "../galleryViewport";
+import type { GalleryRestorePosition } from "./useGalleryResume";
 import { appendUniqueImages } from "../galleryImages";
 import type { GalleryImage, GallerySummary, ImageFilters, ThumbnailStatus } from "../types";
 import { useDebounced } from "../hooks/useDebounced";
@@ -10,6 +12,7 @@ const PAGE_SIZE = 60;
 const GALLERY_POLL_INTERVAL_MS = 10_000;
 
 type ImagePageState = {
+  filenameFallback?: boolean;
   images: GalleryImage[];
   total: number;
   offset: number;
@@ -28,17 +31,17 @@ const EMPTY_IMAGE_PAGE: ImagePageState = {
 };
 
 function backgroundJobsComplete(status: ThumbnailStatus): boolean {
-  return status.backgroundComplete && status.textSearch.backgroundComplete
-    && (!status.videos || (status.videos.playback.backgroundComplete && status.videos.preview.backgroundComplete));
+  return status.backgroundComplete && status.textSearch.backgroundComplete;
 }
 
 // Owns bootstrap, polling and homepage pagination. Filter changes invalidate a page
 // synchronously, before effects run, so old load-more callbacks cannot append to it.
 export function useGalleryData(search: string, imageFilters: ImageFilters, exploreSeed: string, enabled = true,
-  initialPage?: { offset: number; limit: number }, album = "", collection: "library" | "favorites" = "library") {
+  initialPage?: { offset: number; limit: number }, album = "", collection: "library" | "favorites" = "library", restore?: (position: GalleryRestorePosition) => void) {
   // Module preloading must not consume the pending first-scan document.
   const [bootstrap] = useState(takeInitialBootstrap);
   const [reloadToken, setReloadToken] = useState(0);
+  const [summaryToken, refreshSummary] = useState(0);
   const hasInitialImages = Boolean(bootstrap && enabled && collection === "library" && !album && !initialPage && !search.trim()
     && imageFilters.kind === "all" && imageFilters.orientation === "all" && imageFilters.sort === "timeline");
   const [summary, setSummary] = useState<GallerySummary | null>(
@@ -100,7 +103,8 @@ export function useGalleryData(search: string, imageFilters: ImageFilters, explo
   const loadedRequestKey = useRef(requestKey);
   const requestKeyRef = useRef(requestKey);
   requestKeyRef.current = requestKey;
-  const requestImages = useCallback((offset: number, signal: AbortSignal, limit = PAGE_SIZE) => getImages({
+  const requestImages = useCallback((offset: number, signal: AbortSignal, limit = PAGE_SIZE, filenameOnly = false) => getImages({
+    filenameOnly,
     collection, album, search: debouncedSearch,
     ...imageFilters, sort: debouncedSearch && imageFilters.sort === "timeline" ? "default" : imageFilters.sort,
     seed: exploreSeed, offset, limit,
@@ -122,7 +126,7 @@ export function useGalleryData(search: string, imageFilters: ImageFilters, explo
   }, []);
 
   useEffect(() => {
-    if (reloadToken === 0 && bootstrap) return;
+    if (summaryToken === 0 && bootstrap) return;
     const controller = new AbortController();
     getGallery(controller.signal)
       .then((next) => {
@@ -136,7 +140,7 @@ export function useGalleryData(search: string, imageFilters: ImageFilters, explo
         }
       });
     return () => controller.abort();
-  }, [reloadToken]);
+  }, [summaryToken]);
 
   useEffect(() => startVisiblePolling(async signal => {
     const next = await getGallery(signal);
@@ -190,6 +194,17 @@ export function useGalleryData(search: string, imageFilters: ImageFilters, explo
       return;
     }
     const request: ImageNavigation = target ? { ...target } : { key: requestKey, offset: 0, limit: PAGE_SIZE };
+    const current = imagePageRef.current;
+    const refreshing = keepingPage && !navigating && current.images.length > 0
+      && loadedRequestScopeRef.current.reloadToken !== reloadToken;
+    const gallery = refreshing && window.scrollY > 1 ? document.querySelector<HTMLElement>(".content .justified-gallery") : null;
+    const anchor = gallery && restore ? captureGalleryViewportAnchor(gallery, true) : null;
+    const row = anchor ? current.images.findIndex(image => image.id === anchor.imageId) : -1;
+    const absolute = current.offset + row;
+    if (anchor && row >= 0) {
+      request.offset = Math.max(0, absolute - PAGE_SIZE);
+      request.limit = PAGE_SIZE * 2;
+    }
     const scope = requestScopeRef.current;
     const controller = new AbortController();
     pageControllerRef.current = controller;
@@ -206,11 +221,13 @@ export function useGalleryData(search: string, imageFilters: ImageFilters, explo
         if (controller.signal.aborted || requestVersion !== requestVersionRef.current || scope !== requestScopeRef.current) return;
         const nextPage = {
           images: page.items,
+          filenameFallback: page.filenameFallback,
           total: page.total,
           offset: page.offset,
           nextOffset: page.nextOffset,
         };
         loadedRequestScopeRef.current = scope;
+        if (anchor && row >= 0 && page.items.length) restore?.({ anchor, offset: absolute });
         setImagePage(nextPage);
         setLoading(false);
       })
@@ -235,7 +252,7 @@ export function useGalleryData(search: string, imageFilters: ImageFilters, explo
       loadMorePromiseRef.current = null;
       loadMoreController?.abort();
     };
-  }, [enabled, requestImages, reloadToken, textSearchReady, setImagePage, navigation]);
+  }, [enabled, requestImages, reloadToken, textSearchReady, setImagePage, navigation, restore]);
 
   const loadAdjacent = useCallback(function loadAdjacent(previous: boolean): Promise<GalleryImage[]> {
     if (requestKeyRef.current !== requestKey) return Promise.resolve([]);
@@ -260,10 +277,11 @@ export function useGalleryData(search: string, imageFilters: ImageFilters, explo
 
     const promise = (async () => {
       try {
-        const page = await requestImages(offset, controller.signal, previous ? current.offset - offset : PAGE_SIZE);
+        const page = await requestImages(offset, controller.signal, previous ? current.offset - offset : PAGE_SIZE, current.filenameFallback);
         if (controller.signal.aborted || requestVersion !== requestVersionRef.current) return [];
+        if (page.filenameFallback && !current.filenameFallback) throw new Error("语义搜索暂时不可用，请重试");
         const images = previous ? appendUniqueImages(page.items, current.images) : appendUniqueImages(current.images, page.items);
-        setImagePage({ images, total: page.total, offset: previous ? page.offset : current.offset,
+        setImagePage({ images, filenameFallback: current.filenameFallback, total: page.total, offset: previous ? page.offset : current.offset,
           nextOffset: previous ? current.nextOffset : page.nextOffset });
         return previous ? images.slice(0, images.length - current.images.length) : images.slice(current.images.length);
       } catch (reason) {
@@ -314,7 +332,10 @@ export function useGalleryData(search: string, imageFilters: ImageFilters, explo
     pendingPageRef.current = inCurrentPage ? null : next;
     setNavigation(next);
   }, [enabled, requestKey]);
-  const reloadGallery = useCallback(() => setReloadToken(value => value + 1), []);
+  const reloadGallery = useCallback(() => {
+    refreshSummary(value => value + 1);
+    setReloadToken(value => value + 1);
+  }, []);
   const resetLibrary = useCallback(() => {
     requestVersionRef.current += 1;
     skipInitialImagesRef.current = false;
@@ -329,8 +350,8 @@ export function useGalleryData(search: string, imageFilters: ImageFilters, explo
     setLoadingPrevious(false);
     setError(null);
     setNavigation(null);
-    setReloadToken(value => value + 1);
-  }, [setImagePage]);
+    reloadGallery();
+  }, [setImagePage, reloadGallery]);
 
   return { summary, status, imagePage, loading, loadingMore, loadingPrevious, error, setError,
     debouncedSearch, textSearchReady, textSearchMode, loadMoreLibrary, loadPreviousLibrary, jumpToOffset,

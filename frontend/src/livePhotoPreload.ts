@@ -1,5 +1,4 @@
 import { isMotionCached, motionBlob, retainMotionSource } from "./mediaSource";
-import { supportsNativeMotion } from "./livePhotoPlayer";
 import { preloadMediaPlayer } from "./mediaPlayer";
 import { canPrefetchMedia } from "./networkPolicy";
 
@@ -18,11 +17,7 @@ function drain() {
     running++;
     // Original bytes use the same bounded cache as playback. No decoder or
     // video element is kept alive while the user is merely browsing photos.
-    void motionBlob(preload.source, abort.signal).then(async blob => {
-      if (!abort.signal.aborted && !await supportsNativeMotion(preload.source, blob) && !abort.signal.aborted) {
-        await preloadMediaPlayer();
-      }
-    }).catch(() => {}).finally(() => {
+    void Promise.allSettled([motionBlob(preload.source, abort.signal), preloadMediaPlayer()]).finally(() => {
       window.clearTimeout(preload.timeout);
       preload.finished = true;
       running--;

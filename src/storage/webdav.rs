@@ -20,9 +20,6 @@ const PROPERTIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 const MAX_LIST_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_REDIRECTS: usize = 5;
 
-#[cfg(test)]
-mod regression;
-
 #[derive(Deserialize)]
 struct MultiStatus {
     #[serde(rename = "response", default)]

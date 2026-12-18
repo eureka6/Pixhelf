@@ -17,9 +17,32 @@ use crate::{
 
 const AUTOMATIC_MODEL_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+// Unloading a tokenizer can free many small allocations. Keep that work
+// off Tokio's request threads and do not queue overlapping cleanup jobs.
+async fn release_idle_resources(thumbnails: Arc<ThumbnailManager>) {
+    const IDLE: Duration = Duration::from_secs(20);
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let search = thumbnails.text_search();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            crate::assets::release_idle(IDLE);
+            #[cfg(target_os = "linux")]
+            crate::media_runtime::release_idle(IDLE);
+            if let Some(index) = search {
+                index.release_idle(IDLE);
+            }
+        })
+        .await
+        {
+            warn!(%error, "空闲资源清理中断");
+        }
+    }
+}
+
 /// Serve authentication immediately; publish the first gallery only when its
 /// media index and cache entries are ready. Never clean caches against an empty index.
 pub async fn run(state: AppState, config: Config) {
+    tokio::spawn(release_idle_resources(Arc::clone(&state.thumbnails)));
     let cache_path = ScanCache::path(&state.thumbnails.settings_directory(), &config.gallery_dir);
     loop {
         let root = config.gallery_dir.clone();
@@ -38,6 +61,8 @@ pub async fn run(state: AppState, config: Config) {
             });
             let scan_started = Instant::now();
             let mut index = scan_with_cache(&root, &cache)?;
+            let cache_entries = cache.len();
+            drop(cache);
             match crate::storage::cloud::records(&storage) {
                 Ok(records) if !records.is_empty() => index.replace_cloud(records),
                 Ok(_) => {}
@@ -50,7 +75,7 @@ pub async fn run(state: AppState, config: Config) {
             manager.reconcile(&index.timeline_images);
             info!(
                 scan_ms,
-                cache_entries = cache.len(),
+                cache_entries,
                 reconcile_ms = reconcile_started.elapsed().as_millis(),
                 "图库索引已构建"
             );
@@ -111,7 +136,7 @@ async fn prepare_text_search(thumbnails: Arc<ThumbnailManager>, source: TextSear
             let files = files.clone();
             let manager = Arc::clone(&thumbnails);
             tokio::task::spawn_blocking(move || {
-                let index = TextSearchIndex::load(&files.model, &files.vocabulary)?;
+                let index = TextSearchIndex::load(&files.model, &files.tokenizer)?;
                 Ok(manager.enable_text_search(index))
             })
             .await

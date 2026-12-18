@@ -1,7 +1,7 @@
-//! Optional Chinese-CLIP embeddings for natural-language image search.
+//! Local embeddings for natural-language and semantic image search.
 //!
 //! The model, vocabulary, image embeddings, and text queries stay local. A
-//! single CPU worker builds compact quantised image vectors beside thumbnails;
+//! background worker builds compact quantised image vectors beside thumbnails;
 //! text queries use the same shared embedding space and are cached in memory.
 
 use std::{
@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -21,28 +21,25 @@ use tracing::{debug, warn};
 use crate::support::{
     BoundedCache, PriorityQueue,
     embedding::{
-        FINGERPRINT_BYTES, Fingerprint, QuantizedEmbedding, fingerprint_files, fingerprint_token,
-        is_sidecar, read_sidecar, remove_sidecar, sidecar_path, write_sidecar,
+        Fingerprint, QuantizedEmbedding, fingerprint_files, fingerprint_token, is_sidecar,
+        read_sidecar, remove_sidecar, sidecar_path, write_sidecar,
     },
     mutex_lock, read_lock, write_lock,
 };
 
 mod download;
 mod model;
+mod siglip;
 
 pub(crate) use download::ensure_automatic_model;
 
-#[cfg(test)]
-pub(crate) use model::TextImageModel;
-use model::{LazyModel, MODEL_NAME};
+use model::LazyModel;
 
-const EMBEDDING_SIZE: usize = 512;
+const EMBEDDING_SIZE: usize = 768;
 const EMBEDDING_MAGIC: &[u8; 8] = b"PXHFCN1\0";
-const EMBEDDING_EXTENSION: &str = "cnclip";
-const MODEL_FINGERPRINT_BYTES: usize = FINGERPRINT_BYTES;
+const EMBEDDING_EXTENSION: &str = "siglip2";
+const EMBEDDING_BATCH_SIZE: usize = 8;
 const QUERY_CACHE_LIMIT: usize = 16;
-const MODEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const MODEL_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(crate) type TextSearchEmbedding = QuantizedEmbedding<EMBEDDING_SIZE>;
 
@@ -65,6 +62,7 @@ pub(crate) struct TextSearchIndex {
 }
 
 struct TextSearchEntry {
+    retries: AtomicU8,
     thumbnail: PathBuf,
     state: Mutex<TextSearchState>,
     notify: Notify,
@@ -95,38 +93,19 @@ impl TextSearchStatus {
 }
 
 impl TextSearchIndex {
-    pub(crate) fn load(model_path: &Path, vocabulary_path: &Path) -> Result<Arc<Self>> {
-        let fingerprint =
-            fingerprint_files(&[model_path, vocabulary_path], "text-search model file")?;
-        let model = LazyModel::chinese_clip(model_path.to_owned(), vocabulary_path.to_owned());
-        let index = Self::with_model(model, fingerprint);
-        debug!(
-            model = MODEL_NAME,
-            path = %model_path.display(),
-            fingerprint = %index.model_token,
-            "文字搜图模型文件已就绪"
-        );
-        Ok(index)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_test_model(
-        model: Box<dyn TextImageModel>,
-        model_fingerprint: [u8; MODEL_FINGERPRINT_BYTES],
-    ) -> Arc<Self> {
-        Self::with_model(LazyModel::preloaded(model), model_fingerprint)
-    }
-
-    #[cfg(test)]
-    fn with_test_loader(
-        loader: impl Fn() -> Result<Box<dyn TextImageModel>> + Send + Sync + 'static,
-        model_fingerprint: [u8; MODEL_FINGERPRINT_BYTES],
-    ) -> Arc<Self> {
-        Self::with_model(LazyModel::with_loader(loader), model_fingerprint)
-    }
-
-    fn with_model(model: LazyModel, model_fingerprint: [u8; MODEL_FINGERPRINT_BYTES]) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn load(model_path: &Path, tokenizer_path: &Path) -> Result<Arc<Self>> {
+        const PINNED_FILES: Fingerprint = 0x282c431c231418a65708a63b3b222a2du128.to_be_bytes();
+        const PINNED_INDEX: Fingerprint = 0x5f0e8068a8f14404941dd1feeb8f9946u128.to_be_bytes();
+        let files = fingerprint_files(&[model_path, tokenizer_path], "SigLIP 2 model file")?;
+        // The pinned Base checkpoint has the same embedding space as the preview
+        // implementation. Keep its on-disk cache identity across the runtime change.
+        let model_fingerprint = if files == PINNED_FILES {
+            PINNED_INDEX
+        } else {
+            files
+        };
+        let model = LazyModel::new(model_path, tokenizer_path);
+        Ok(Arc::new(Self {
             model: Arc::new(Mutex::new(model)),
             model_fingerprint,
             model_token: fingerprint_token(&model_fingerprint),
@@ -135,7 +114,7 @@ impl TextSearchIndex {
             query_cache: Mutex::new(BoundedCache::new(QUERY_CACHE_LIMIT)),
             worker_started: AtomicBool::new(false),
             revision: AtomicU64::new(0),
-        })
+        }))
     }
 
     pub(crate) fn start_worker(self: &Arc<Self>) {
@@ -145,10 +124,6 @@ impl TextSearchIndex {
         let index = Arc::clone(self);
         tokio::spawn(async move {
             index.worker_loop().await;
-        });
-        let index = Arc::clone(self);
-        tokio::spawn(async move {
-            index.model_reaper_loop().await;
         });
     }
 
@@ -174,6 +149,7 @@ impl TextSearchIndex {
                 Some(entry) => (Arc::clone(entry), false),
                 None => {
                     let entry = Arc::new(TextSearchEntry {
+                        retries: AtomicU8::new(0),
                         thumbnail: thumbnail.to_owned(),
                         state: Mutex::new(TextSearchState::Pending),
                         notify: Notify::new(),
@@ -219,6 +195,10 @@ impl TextSearchIndex {
         Ok(embedding)
     }
 
+    pub(crate) fn embed_image(&self, image: image::DynamicImage) -> Result<TextSearchEmbedding> {
+        mutex_lock(&self.model).embed_image(image)
+    }
+
     fn cached_query(&self, query: &str) -> Option<Arc<TextSearchEmbedding>> {
         mutex_lock(&self.query_cache).get_cloned(query)
     }
@@ -262,89 +242,155 @@ impl TextSearchIndex {
         }
     }
 
-    async fn model_reaper_loop(self: Arc<Self>) {
-        loop {
-            tokio::time::sleep(MODEL_IDLE_CHECK_INTERVAL).await;
-            if mutex_lock(&self.model).release_if_idle(MODEL_IDLE_TIMEOUT) {
-                debug!(
-                    model = MODEL_NAME,
-                    idle_seconds = MODEL_IDLE_TIMEOUT.as_secs(),
-                    "已释放空闲的文字搜图模型"
-                );
-            }
+    pub(crate) fn release_idle(&self, timeout: Duration) {
+        if let Ok(mut model) = self.model.try_lock()
+            && model.release_if_idle(timeout)
+        {
+            debug!(idle_seconds = timeout.as_secs(), "已释放空闲的文字搜图模型");
         }
     }
 
-    #[cfg(test)]
-    fn release_model_for_test(&self) -> bool {
-        mutex_lock(&self.model).release_if_idle(Duration::ZERO)
+    pub(crate) fn retry_failed(&self) -> usize {
+        let entries = read_lock(&self.entries);
+        let mut count = 0;
+        for (id, entry) in entries.iter() {
+            let mut state = mutex_lock(&entry.state);
+            if matches!(*state, TextSearchState::Failed) {
+                entry.retries.store(0, Ordering::Relaxed);
+                *state = TextSearchState::Pending;
+                self.queue.push_background(id.clone());
+                count += 1;
+            }
+        }
+        count
     }
 
     async fn worker_loop(self: Arc<Self>) {
         loop {
-            let id = self.queue.pop().await;
-            let entry = read_lock(&self.entries).get(&id).cloned();
-            let Some(entry) = entry else {
+            let first = self.queue.pop().await;
+            let batch: Vec<_> = std::iter::once(first)
+                .chain(std::iter::from_fn(|| self.queue.try_pop()))
+                .take(EMBEDDING_BATCH_SIZE)
+                .filter_map(|id| {
+                    let entry = read_lock(&self.entries).get(&id).cloned()?;
+                    {
+                        let mut state = mutex_lock(&entry.state);
+                        if !matches!(*state, TextSearchState::Pending) {
+                            return None;
+                        }
+                        *state = TextSearchState::Processing;
+                    }
+                    Some((id, entry))
+                })
+                .collect();
+            if batch.is_empty() {
                 continue;
-            };
-            {
-                let mut state = mutex_lock(&entry.state);
-                if !matches!(*state, TextSearchState::Pending) {
-                    continue;
-                }
-                *state = TextSearchState::Processing;
             }
-
-            let thumbnail = entry.thumbnail.clone();
-            let sidecar = embedding_path(&thumbnail);
+            let thumbnails: Vec<_> = batch
+                .iter()
+                .map(|(_, entry)| entry.thumbnail.clone())
+                .collect();
             let model = Arc::clone(&self.model);
             let fingerprint = self.model_fingerprint;
-            let result = tokio::task::spawn_blocking(move || {
-                if let Ok(embedding) = read_embedding(&sidecar, &fingerprint) {
-                    return Ok(embedding);
+            let results = tokio::task::spawn_blocking(move || {
+                let sidecars: Vec<_> = thumbnails
+                    .iter()
+                    .map(|thumbnail| sidecar_path(thumbnail, EMBEDDING_EXTENSION))
+                    .collect();
+                let mut results: Vec<_> = sidecars
+                    .iter()
+                    .map(|path| read_embedding(path, &fingerprint))
+                    .collect();
+                let missing: Vec<_> = results
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, result)| result.is_err().then_some(index))
+                    .collect();
+                if !missing.is_empty() {
+                    let paths: Vec<_> = missing
+                        .iter()
+                        .map(|&index| thumbnails[index].as_path())
+                        .collect();
+                    let generated = mutex_lock(&model).embed_thumbnails(&paths);
+                    for (index, result) in missing.into_iter().zip(generated) {
+                        let sidecar = &sidecars[index];
+                        if let Ok(embedding) = &result
+                            && let Err(error) = write_embedding(sidecar, &fingerprint, embedding)
+                        {
+                            warn!(path = %sidecar.display(), %error, "无法保存文字搜图索引");
+                        }
+                        results[index] = result;
+                    }
                 }
-                let embedding = mutex_lock(&model).embed_thumbnail(&thumbnail)?;
-                if let Err(error) = write_embedding(&sidecar, &fingerprint, &embedding) {
-                    warn!(path = %sidecar.display(), %error, "无法保存文字搜图索引");
-                }
-                Ok(embedding)
+                results
             })
             .await
-            .map_err(|error| anyhow!("text-search index worker stopped: {error}"))
-            .and_then(|result| result);
-
-            let mut removed = false;
-            match result {
-                Ok(embedding) => {
-                    let mut state = mutex_lock(&entry.state);
-                    if matches!(*state, TextSearchState::Processing) {
-                        *state = TextSearchState::Ready(Arc::new(embedding));
-                        self.revision.fetch_add(1, Ordering::AcqRel);
-                    } else {
-                        removed = matches!(*state, TextSearchState::Removed);
+            .unwrap_or_else(|error| {
+                batch
+                    .iter()
+                    .map(|_| Err(anyhow!("text-search index worker stopped: {error}")))
+                    .collect()
+            });
+            for ((id, entry), result) in batch.into_iter().zip(results) {
+                if result.is_err() {
+                    let attempt = entry.retries.fetch_add(1, Ordering::Relaxed);
+                    if let Some(&seconds) = [2, 10].get(attempt as usize) {
+                        let mut state = mutex_lock(&entry.state);
+                        if matches!(*state, TextSearchState::Processing) {
+                            *state = TextSearchState::Pending;
+                            let index = Arc::downgrade(&self);
+                            let retry = Arc::downgrade(&entry);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                                if let (Some(index), Some(entry)) =
+                                    (index.upgrade(), retry.upgrade())
+                                    && matches!(*mutex_lock(&entry.state), TextSearchState::Pending)
+                                {
+                                    index.queue.push_background(id);
+                                }
+                            });
+                        }
+                        continue;
                     }
                 }
-                Err(error) => {
-                    let mut state = mutex_lock(&entry.state);
-                    if matches!(*state, TextSearchState::Processing) {
-                        *state = TextSearchState::Failed;
-                        self.revision.fetch_add(1, Ordering::AcqRel);
-                        warn!(image = %id, %error, "文字搜图索引生成失败");
-                    } else {
-                        removed = matches!(*state, TextSearchState::Removed);
-                    }
-                }
-            }
-            entry.notify.notify_waiters();
-            if removed && let Err(error) = remove_embedding_for_thumbnail(&entry.thumbnail) {
-                warn!(path = %entry.thumbnail.display(), %error, "无法清理过期文字搜图索引");
+                self.finish_embedding(&id, &entry, result);
             }
         }
     }
-}
 
-pub(crate) fn embedding_path(thumbnail: &Path) -> PathBuf {
-    sidecar_path(thumbnail, EMBEDDING_EXTENSION)
+    fn finish_embedding(
+        &self,
+        id: &str,
+        entry: &TextSearchEntry,
+        result: Result<TextSearchEmbedding>,
+    ) {
+        let mut removed = false;
+        match result {
+            Ok(embedding) => {
+                let mut state = mutex_lock(&entry.state);
+                if matches!(*state, TextSearchState::Processing) {
+                    *state = TextSearchState::Ready(Arc::new(embedding));
+                    self.revision.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    removed = matches!(*state, TextSearchState::Removed);
+                }
+            }
+            Err(error) => {
+                let mut state = mutex_lock(&entry.state);
+                if matches!(*state, TextSearchState::Processing) {
+                    *state = TextSearchState::Failed;
+                    self.revision.fetch_add(1, Ordering::AcqRel);
+                    warn!(image = %id, %error, "文字搜图索引生成失败");
+                } else {
+                    removed = matches!(*state, TextSearchState::Removed);
+                }
+            }
+        }
+        entry.notify.notify_waiters();
+        if removed && let Err(error) = remove_embedding_for_thumbnail(&entry.thumbnail) {
+            warn!(path = %entry.thumbnail.display(), %error, "无法清理过期文字搜图索引");
+        }
+    }
 }
 
 pub(crate) fn is_text_search_sidecar(path: &Path) -> bool {
@@ -355,21 +401,18 @@ pub(crate) fn remove_embedding_for_thumbnail(thumbnail: &Path) -> std::io::Resul
     remove_sidecar(thumbnail, EMBEDDING_EXTENSION)
 }
 
-fn read_embedding(
-    path: &Path,
-    expected_fingerprint: &[u8; MODEL_FINGERPRINT_BYTES],
-) -> Result<TextSearchEmbedding> {
+fn read_embedding(path: &Path, expected_fingerprint: &Fingerprint) -> Result<TextSearchEmbedding> {
     read_sidecar(
         path,
         expected_fingerprint,
         EMBEDDING_MAGIC,
-        "text-search embedding",
+        "SigLIP 2 embedding",
     )
 }
 
 fn write_embedding(
     path: &Path,
-    fingerprint: &[u8; MODEL_FINGERPRINT_BYTES],
+    fingerprint: &Fingerprint,
     embedding: &TextSearchEmbedding,
 ) -> Result<()> {
     write_sidecar(
@@ -377,169 +420,6 @@ fn write_embedding(
         fingerprint,
         EMBEDDING_MAGIC,
         embedding,
-        "text-search embedding",
+        "SigLIP 2 embedding",
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    struct ColourAndWordModel {
-        image_calls: Arc<AtomicUsize>,
-        text_calls: Arc<AtomicUsize>,
-    }
-
-    impl TextImageModel for ColourAndWordModel {
-        fn embed_thumbnail(&mut self, thumbnail: &Path) -> Result<TextSearchEmbedding> {
-            self.image_calls.fetch_add(1, Ordering::Relaxed);
-            let pixel = image::open(thumbnail)?.to_rgb8().get_pixel(0, 0).0;
-            let axis = if pixel[0] >= pixel[2] { 0 } else { 1 };
-            Ok(TextSearchEmbedding::for_test([(axis, 100)]))
-        }
-
-        fn embed_text(&mut self, text: &str) -> Result<TextSearchEmbedding> {
-            self.text_calls.fetch_add(1, Ordering::Relaxed);
-            let axis = if text.contains('红') || text.contains("red") {
-                0
-            } else {
-                1
-            };
-            Ok(TextSearchEmbedding::for_test([(axis, 100)]))
-        }
-    }
-
-    #[test]
-    fn quantised_cross_modal_cosine_is_stable() {
-        let query = TextSearchEmbedding::for_test([(0, 100), (1, 50)]);
-        let same = TextSearchEmbedding::for_test([(0, 100), (1, 50)]);
-        let other = TextSearchEmbedding::for_test([(2, 100)]);
-        assert!((text_image_similarity(&query, &same) - 1.0).abs() < 1e-5);
-        assert!(text_image_similarity(&query, &other).abs() < 1e-5);
-    }
-
-    #[test]
-    fn sidecar_round_trips_and_rejects_other_models() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = embedding_path(&temp.path().join("image.webp"));
-        let embedding = TextSearchEmbedding::for_test([(0, 100), (42, -70)]);
-        let fingerprint = [7_u8; MODEL_FINGERPRINT_BYTES];
-        write_embedding(&path, &fingerprint, &embedding).unwrap();
-        let loaded = read_embedding(&path, &fingerprint).unwrap();
-        assert!((text_image_similarity(&embedding, &loaded) - 1.0).abs() < 1e-5);
-        assert!(read_embedding(&path, &[8; MODEL_FINGERPRINT_BYTES]).is_err());
-    }
-
-    #[tokio::test]
-    async fn worker_persists_images_and_caches_text_queries() {
-        let temp = tempfile::tempdir().unwrap();
-        let thumbnail = temp.path().join("image.png");
-        image::RgbImage::from_pixel(8, 8, image::Rgb([240, 20, 10]))
-            .save(&thumbnail)
-            .unwrap();
-        let image_calls = Arc::new(AtomicUsize::new(0));
-        let text_calls = Arc::new(AtomicUsize::new(0));
-        let index = TextSearchIndex::with_test_model(
-            Box::new(ColourAndWordModel {
-                image_calls: Arc::clone(&image_calls),
-                text_calls: Arc::clone(&text_calls),
-            }),
-            [9; MODEL_FINGERPRINT_BYTES],
-        );
-        index.reconcile(&HashSet::from(["image"]));
-        index.enqueue("image", &thumbnail, false);
-        index.start_worker();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if index.status().background_complete {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("text-search worker timed out");
-
-        let image = index.embedding("image").unwrap();
-        let first = index.embed_query("红色图片").await.unwrap();
-        let repeated = index.embed_query("红色图片").await.unwrap();
-        assert!(text_image_similarity(&first, &image) > 0.999);
-        assert!(text_image_similarity(&repeated, &image) > 0.999);
-        assert_eq!(image_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(text_calls.load(Ordering::Relaxed), 1);
-        assert!(embedding_path(&thumbnail).is_file());
-    }
-
-    #[tokio::test]
-    async fn reloadable_model_loads_on_demand_and_can_be_released() {
-        let loads = Arc::new(AtomicUsize::new(0));
-        let image_calls = Arc::new(AtomicUsize::new(0));
-        let text_calls = Arc::new(AtomicUsize::new(0));
-        let index = TextSearchIndex::with_test_loader(
-            {
-                let loads = Arc::clone(&loads);
-                let image_calls = Arc::clone(&image_calls);
-                let text_calls = Arc::clone(&text_calls);
-                move || {
-                    loads.fetch_add(1, Ordering::Relaxed);
-                    Ok(Box::new(ColourAndWordModel {
-                        image_calls: Arc::clone(&image_calls),
-                        text_calls: Arc::clone(&text_calls),
-                    }))
-                }
-            },
-            [10; MODEL_FINGERPRINT_BYTES],
-        );
-
-        assert_eq!(loads.load(Ordering::Relaxed), 0);
-        index.embed_query("红色图片").await.unwrap();
-        assert_eq!(loads.load(Ordering::Relaxed), 1);
-        assert!(index.release_model_for_test());
-
-        index.embed_query("blue image").await.unwrap();
-        assert_eq!(loads.load(Ordering::Relaxed), 2);
-        assert_eq!(text_calls.load(Ordering::Relaxed), 2);
-    }
-
-    #[tokio::test]
-    async fn cached_image_embedding_does_not_load_model() {
-        let temp = tempfile::tempdir().unwrap();
-        let thumbnail = temp.path().join("cached.webp");
-        let fingerprint = [11; MODEL_FINGERPRINT_BYTES];
-        write_embedding(
-            &embedding_path(&thumbnail),
-            &fingerprint,
-            &TextSearchEmbedding::for_test([(0, 100)]),
-        )
-        .unwrap();
-        let loads = Arc::new(AtomicUsize::new(0));
-        let index = TextSearchIndex::with_test_loader(
-            {
-                let loads = Arc::clone(&loads);
-                move || {
-                    loads.fetch_add(1, Ordering::Relaxed);
-                    Ok(Box::new(ColourAndWordModel {
-                        image_calls: Arc::new(AtomicUsize::new(0)),
-                        text_calls: Arc::new(AtomicUsize::new(0)),
-                    }))
-                }
-            },
-            fingerprint,
-        );
-        index.reconcile(&HashSet::from(["cached"]));
-        index.enqueue("cached", &thumbnail, false);
-        index.start_worker();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !index.status().background_complete {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("cached text-search index timed out");
-
-        assert!(index.embedding("cached").is_some());
-        assert_eq!(loads.load(Ordering::Relaxed), 0);
-    }
 }

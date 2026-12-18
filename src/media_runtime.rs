@@ -1,4 +1,6 @@
-use std::{process::Command, time::Duration};
+#[cfg(not(target_os = "linux"))]
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -17,9 +19,7 @@ pub(crate) enum Tool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn command(tool: Tool) -> Result<Command> {
-    linux::command(tool)
-}
+pub(crate) use linux::{command, release_idle};
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn command(tool: Tool) -> Result<Command> {

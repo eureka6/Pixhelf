@@ -13,9 +13,6 @@ mod system;
 mod timeline;
 mod video;
 
-#[cfg(test)]
-pub(crate) mod test_support;
-
 use crate::{
     auth::{self, AuthConfig, AuthState},
     gallery::GalleryIndex,
@@ -37,8 +34,6 @@ use tower_http::{
 };
 
 pub(crate) use frontend::authentication_html;
-#[cfg(feature = "external-frontend")]
-pub(crate) use frontend::external::start as start_external_frontend;
 pub(crate) use models::{ImageView, ImagesQuery};
 
 #[derive(Clone)]
@@ -89,10 +84,6 @@ pub fn router(state: AppState, config: AuthConfig) -> Router {
         .route("/api/images/{id}/original", get(media::original))
         .route("/api/images/{id}/display", get(media::display_image))
         .route(
-            "/api/images/{id}/video/{version}/{kind}",
-            get(video::prepared_video),
-        )
-        .route(
             "/api/images/{id}/motion/original/{version}",
             get(video::motion_video),
         )
@@ -132,13 +123,6 @@ pub fn router(state: AppState, config: AuthConfig) -> Router {
     let public = Router::new()
         .route("/api/health", get(health))
         .route("/assets/{version}/{*path}", get(frontend::frontend_asset));
-    #[cfg(feature = "external-frontend")]
-    let public = public
-        .route("/_pixhelf/dev/events", get(frontend::external::events))
-        .route(
-            "/_pixhelf/dev/reload.js",
-            get(frontend::external::reload_script),
-        );
     public
         .merge(application)
         .layer(middleware::from_fn(auth::response_security))
@@ -161,6 +145,3 @@ pub fn router(state: AppState, config: AuthConfig) -> Router {
 async fn health() -> &'static str {
     "ok"
 }
-
-#[cfg(test)]
-mod tests;

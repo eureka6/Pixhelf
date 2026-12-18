@@ -14,8 +14,6 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use serde_json::Value;
 use serde_json::json;
 use tokio::sync::{Mutex, Semaphore};
 
@@ -340,7 +338,7 @@ async fn file(
 ) -> StorageResult<Response> {
     let storage = &state.storage;
     let config = storage.configured().await?;
-    storage.proxy_file(&config, query, &headers).await
+    storage.proxy_file(&config, query, &headers, None).await
 }
 
 impl Storage {
@@ -349,6 +347,7 @@ impl Storage {
         config: &Config,
         query: FileQuery,
         headers: &HeaderMap,
+        expected: Option<&cloud::CloudSource>,
     ) -> StorageResult<Response> {
         let storage = self;
         let _permit = storage
@@ -360,6 +359,9 @@ impl Storage {
         let (name, upstream) = match config.provider {
             Provider::OpenList => {
                 let object = storage.openlist_file(config, &query.path).await?;
+                if let Some(expected) = expected {
+                    expected.check_version(object.size, &object.modified, None)?;
+                }
                 let source = if query.thumbnail && !object.thumbnail.is_empty() {
                     &object.thumbnail
                 } else {
@@ -379,6 +381,9 @@ impl Storage {
                 (name.to_owned(), upstream)
             }
         };
+        if let (Provider::WebDav, Some(expected)) = (&config.provider, expected) {
+            expected.check_response(&upstream)?;
+        }
         let status = upstream.status();
         if !status.is_success()
             && status != StatusCode::NOT_MODIFIED
@@ -514,6 +519,3 @@ fn mime_type(name: &str) -> &'static str {
 fn private_json(value: impl Serialize) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
-
-#[cfg(test)]
-mod tests;

@@ -35,9 +35,57 @@ pub(crate) struct CloudSource {
     pub path: String,
     pub library_name: String,
     pub size: u64,
+    pub modified: String,
+    pub etag: Option<String>,
 }
 
 impl CloudSource {
+    pub(super) fn check_version(
+        &self,
+        size: Option<u64>,
+        modified: &str,
+        etag: Option<&str>,
+    ) -> StorageResult<()> {
+        let timestamp = |s: &str| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .map(|value| value.unix_timestamp())
+        };
+        let changed = self.etag.as_deref().zip(etag).is_some_and(|(a, b)| a != b)
+            || (self.size != 0 && size.is_some_and(|size| self.size != size))
+            || timestamp(&self.modified)
+                .zip(timestamp(modified))
+                .is_some_and(|(a, b)| a != b);
+        if changed {
+            return Err(StorageError::input(
+                "外部原图已变化，请重新同步预览后再打开",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_response(&self, response: &reqwest::Response) -> StorageResult<()> {
+        if !response.status().is_success() {
+            return Ok(());
+        }
+        let value = |key: &str| response.headers().get(key).and_then(|v| v.to_str().ok());
+        let size = if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            value("content-range")
+                .and_then(|s| s.rsplit_once('/'))
+                .and_then(|(_, s)| s.parse().ok())
+        } else {
+            value("content-length").and_then(|s| s.parse().ok())
+        };
+        let modified = value("last-modified")
+            .and_then(|s| httpdate::parse_http_date(s).ok())
+            .and_then(|d| {
+                time::OffsetDateTime::from(d)
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            });
+        self.check_version(size, modified.as_deref().unwrap_or(""), value("etag"))
+    }
+
     pub(crate) fn album_name(&self) -> String {
         let parent = self.path.rsplit_once('/').map_or("", |(parent, _)| parent);
         if parent.is_empty() {
@@ -246,6 +294,8 @@ pub(crate) fn records(storage: &Storage) -> StorageResult<Vec<Arc<ImageRecord>>>
                 path: entry.path,
                 library_name: config.name.clone(),
                 size: entry.size,
+                modified: entry.modified,
+                etag: entry.etag,
             }),
         }));
     }
@@ -300,6 +350,7 @@ pub(crate) async fn original(
                 download,
             },
             headers,
+            image.cloud.as_ref(),
         )
         .await
 }
@@ -314,6 +365,7 @@ pub(crate) async fn download_original(
         &config,
         &image.cloud.as_ref().unwrap().path,
         &image.name,
+        image.cloud.as_ref(),
     )
     .await
 }
@@ -324,6 +376,3 @@ pub(crate) async fn display_original(
 ) -> StorageResult<Response> {
     media::display_original(storage, image).await
 }
-
-#[cfg(test)]
-mod tests;

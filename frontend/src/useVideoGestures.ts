@@ -133,8 +133,9 @@ export function useVideoGestures(options: GestureOptions) {
       const dx = event.clientX - gesture.x, dy = event.clientY - gesture.y;
       if (gesture.mode === "pending" && Math.hypot(dx, dy) > 10) {
         window.clearTimeout(pressTimer);
-        gesture.mode = gesture.type !== "mouse" && gesture.adjusts && Math.abs(dy) > Math.abs(dx) * 1.2
-          ? gesture.side === "left" ? "brightness" : "volume" : "cancelled";
+        if (gesture.type !== "mouse" && gesture.adjusts && Math.abs(dy) > Math.abs(dx) * 1.2) {
+          gesture.mode = gesture.side === "left" ? "brightness" : "volume";
+        } else gesture.mode = "cancelled";
       }
       if (gesture.mode !== "brightness" && gesture.mode !== "volume") return;
       const value = clamp((gesture.mode === "volume" ? gesture.volume : gesture.brightness) - dy / Math.max(1, gesture.height * .6));
@@ -154,7 +155,8 @@ export function useVideoGestures(options: GestureOptions) {
         feedbackTimer = window.setTimeout(() => setFeedback(null), 900);
         return;
       }
-      if (gesture.mode !== "pending" || latest.current.disabled) return;
+      if (latest.current.disabled) return;
+      if (gesture.mode !== "pending") return;
       if (gesture.double) {
         if (gesture.type === "mouse") latest.current.onDoubleClick();
         else if (!latest.current.seekDisabled) {

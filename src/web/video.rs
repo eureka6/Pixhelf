@@ -1,82 +1,14 @@
-//! Prepared video and embedded live-photo byte-range responses.
-use super::{
-    cache::{is_not_modified, not_modified, with_cache_headers},
-    media::serve_file,
-};
+//! Byte-range responses for embedded Live Photo clips.
+use super::cache::{is_not_modified, not_modified, with_cache_headers};
 use crate::management::sharing::ReadState;
 use axum::{
-    Json,
     body::Body,
-    extract::{Path, Query, Request},
+    extract::{Path, Request},
     http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
-use std::sync::Arc;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
-
-#[derive(Default, Deserialize)]
-pub(super) struct VideoQuery {
-    #[serde(default)]
-    status: bool,
-    retry: Option<String>,
-}
-
-pub(super) async fn prepared_video(
-    ReadState(state): ReadState,
-    Path((id, version, kind)): Path<(String, String, String)>,
-    Query(query): Query<VideoQuery>,
-    request: Request,
-) -> Result<Response, StatusCode> {
-    use crate::video_jobs::{self, PreparedAsset, VideoKind};
-    let kind = match kind.as_str() {
-        "playback.mp4" => VideoKind::Playback,
-        "preview.mp4" => VideoKind::Preview,
-        _ => return Err(StatusCode::NOT_FOUND),
-    };
-    let record = {
-        let index = state.index.read().await;
-        index.image(&id).cloned().ok_or(StatusCode::NOT_FOUND)?
-    };
-    if video_jobs::version(&record).as_deref() != Some(&version) {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let current = Arc::clone(&record);
-    tokio::task::spawn_blocking(move || video_jobs::ensure_current(&current))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-    let asset = state
-        .thumbnails
-        .videos
-        .request(&record, kind, query.retry.is_some())
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let (status, phase) = match asset {
-        PreparedAsset::Ready(path) if !query.status => {
-            return serve_file(
-                path,
-                request,
-                &format!("\"video-{version}-{}\"", kind.name()),
-                "private, max-age=31536000, immutable",
-            )
-            .await;
-        }
-        PreparedAsset::Ready(_) => (StatusCode::OK, "ready"),
-        PreparedAsset::Pending(phase) => (StatusCode::ACCEPTED, phase),
-        PreparedAsset::Failed => (StatusCode::UNPROCESSABLE_ENTITY, "failed"),
-    };
-    let mut response = (status, Json(serde_json::json!({ "state": phase }))).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if status == StatusCode::ACCEPTED {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-    }
-    Ok(response)
-}
 
 pub(super) async fn motion_video(
     ReadState(state): ReadState,

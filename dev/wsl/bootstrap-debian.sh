@@ -44,4 +44,4 @@ fi
 npm --prefix frontend ci
 cargo fetch --locked
 cargo fetch --locked --manifest-path xtask/Cargo.toml
-printf '\nReady. In your terminal run:\n  source "$HOME/.cargo/env"\n  cargo xtask dev\n'
+printf '\nReady. In your terminal run:\n  source "$HOME/.cargo/env"\n  cargo build --release --locked\n  See docs/DEVELOPMENT.md to run the release.\n'

@@ -160,6 +160,8 @@
 .content {
   min-height: 100vh;
   padding: calc(var(--topbar-height) + 14px) 18px 34px;
+  /* During resize, the previous photo rows must not widen the mobile viewport. */
+  overflow-x: clip;
   overflow-anchor: none;
 }
 
@@ -1197,6 +1199,8 @@
 
 .viewer-similar-section {
   --similar-scroll-margin: 90px;
+  /* Measure the final gap and padding even under the reduced-motion rule. */
+  transition-property: none;
   scroll-margin-top: var(--similar-scroll-margin);
   min-height: calc(100vh - var(--similar-scroll-margin));
   min-height: calc(100dvh - var(--similar-scroll-margin));

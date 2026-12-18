@@ -1,5 +1,4 @@
-import { LivePhotoPlayer } from "./livePhotoPlayer";
-import type { PlayerCallbacks } from "./mediaPlayer";
+import { MediaPlayer, type PlayerCallbacks } from "./mediaPlayer";
 import { retainMotionSource } from "./mediaSource";
 
 // A gallery/slideshow revisit needs the decoder as well as the compressed bytes.
@@ -11,7 +10,7 @@ const IDLE_MS = 5 * 60_000;
 const players = new Map<string, CachedPlayer>();
 
 class CachedPlayer {
-  readonly player: LivePhotoPlayer;
+  readonly player: MediaPlayer;
   callbacks: PlayerCallbacks | undefined;
   framed = false;
   failed = false;
@@ -23,7 +22,7 @@ class CachedPlayer {
   constructor(readonly source: string, host: HTMLDivElement, callbacks: PlayerCallbacks, fullSize: boolean) {
     this.callbacks = callbacks;
     this.releaseBytes = retainMotionSource(source);
-    this.player = new LivePhotoPlayer(host, source, {
+    this.player = new MediaPlayer(host, source, "motion.mov", true, {
       state: state => this.callbacks?.state?.(state),
       frame: () => { this.framed = true; this.callbacks?.frame?.(); trim(); },
       error: error => {
@@ -31,7 +30,7 @@ class CachedPlayer {
         this.callbacks?.error?.(error);
         this.destroy();
       },
-    }, fullSize);
+    }, true, { sourceResolution: fullSize, retainBytes: true, quickStart: true });
   }
 
   destroy() {

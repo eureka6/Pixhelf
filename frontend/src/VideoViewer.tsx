@@ -7,8 +7,7 @@ import type { ImageViewerProps } from "./ImageViewer";
 import { ChevronUp, LoaderCircle, RefreshCw, ScanSearch, SkipBack, SkipForward, X } from "./icons";
 import { ImageCardActions } from "./ImageCardActions";
 import { stopMediaPreview } from "./MediaPreview";
-import type { PlayerState, VideoPlayer } from "./mediaPlayer";
-import { useSlideshowPause, ViewerSlideshow } from "./ViewerSlideshow";
+import type { VideoPlayer } from "./mediaPlayer";
 import { PhotoInformation } from "./PhotoInformation";
 import { SimilarImageGallery, SimilarImageSkeleton } from "./SimilarImages";
 import { useModalDialog } from "./useModalDialog";
@@ -16,10 +15,12 @@ import { VideoEpisodes } from "./VideoEpisodes";
 import { VideoPlayback, type PlaybackState } from "./VideoPlayback";
 import { prepareViewerImages, viewerOriginalUrl, viewerThumbnailUrl } from "./viewerAssets";
 
-export function VideoViewer({ images, activeIndex, hasMore, loadingMore, onLoadMoreImages, onClose, onOpenImage, onSelectImage, onSelectImages, onClearSelection, selectedIds, selectionDisabled, onOpenSimilarImage,
+const panelTriggers = { episodes: ".video-episodes-toggle", rate: ".video-rate-toggle", time: ".video-time-toggle" };
+const panelNavigation = ".video-return, .video-previous, .video-next";
+
+export function VideoViewer({ images, activeIndex, hasMore, loadingMore, onLoadMoreImages, onSelectEpisode, videoPanel, onVideoPanelChange, onClose, onOpenImage, onSelectImage, onSelectImages, onClearSelection, selectedIds, selectionDisabled, onOpenSimilarImage,
   similarActive, similarImages, similarTotal, similarHasMore, similarLoading, similarLoadingMore, similarError,
   onSearchSimilar, onSearchVideoFrame, similarFrameTime, onLoadMoreSimilar,
-  slideshowRequest = 0,
 }: ImageViewerProps) {
   const image = images[activeIndex]!;
   const videoRef = useRef<VideoPlayer | null>(null);
@@ -29,29 +30,24 @@ export function VideoViewer({ images, activeIndex, hasMore, loadingMore, onLoadM
   const detailsVisible = useRef(false);
   const [details, setDetails] = useState(false);
   const [menu, setMenu] = useState(false);
-  const [episodesOpen, setEpisodesOpen] = useState(false);
+  const episodesOpen = videoPanel === "episodes";
   const [capturing, setCapturing] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const captureJob = useRef<object | null>(null);
   const [state, setState] = useState<PlaybackState>("loading");
-  const [playback, setPlayback] = useState<{ id: string; state: PlayerState } | null>(null);
-  const playbackState = playback?.id === image.id ? playback.state : "loading";
-  const [slideshowPlaying, setSlideshowPlaying] = useState(false);
-  const [slideshowRunning, setSlideshowRunning] = useState(false);
-  const { setPaused } = useSlideshowPause();
-  const episodes = slideshowRequest ? images : images.filter(image => image.video);
-  const episodeIndex = slideshowRequest ? activeIndex : images.slice(0, activeIndex).filter(episode => episode.video).length;
+  const episodes = images.filter(image => image.video);
+  const episodeIndex = episodes.findIndex(episode => episode.id === image.id);
   const previousEpisode = episodes[episodeIndex - 1];
   const nextEpisode = episodes[episodeIndex + 1];
   const canNext = Boolean(nextEpisode) || hasMore;
   const [findingNext, setFindingNext] = useState(false);
   const navigationJob = useRef<object | null>(null);
-  const navigationLatest = useRef({ hasMore, onLoadMoreImages, onOpenImage });
-  navigationLatest.current = { hasMore, onLoadMoreImages, onOpenImage };
+  const navigationLatest = useRef({ hasMore, onLoadMoreImages, onSelectEpisode });
+  navigationLatest.current = { hasMore, onLoadMoreImages, onSelectEpisode };
   const waitingForNext = findingNext || (loadingMore && !nextEpisode);
   const navigateEpisode = async (direction: -1 | 1) => {
     const target = direction < 0 ? previousEpisode : nextEpisode;
-    if (target) { onOpenImage(target); return; }
+    if (target) { onSelectEpisode(target); return; }
     if (direction < 0 || !hasMore || navigationJob.current) return;
     const job = navigationJob.current = {};
     setFindingNext(true);
@@ -60,8 +56,8 @@ export function VideoViewer({ images, activeIndex, hasMore, loadingMore, onLoadM
       while (navigationLatest.current.hasMore && navigationJob.current === job) {
         const incoming = await navigationLatest.current.onLoadMoreImages();
         if (navigationJob.current !== job) return;
-        const next = slideshowRequest ? incoming[0] : incoming.find(image => image.video);
-        if (next) { navigationLatest.current.onOpenImage(next); return; }
+        const next = incoming.find(image => image.video);
+        if (next) { navigationLatest.current.onSelectEpisode(next); return; }
         if (!incoming.length) return;
         // Let the new pagination cursor reach the next load callback.
         await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
@@ -70,9 +66,22 @@ export function VideoViewer({ images, activeIndex, hasMore, loadingMore, onLoadM
       if (navigationJob.current === job) { navigationJob.current = null; setFindingNext(false); }
     }
   };
+  const selectAdjacentEpisode = (direction: -1 | 1) => {
+    const select = () => { void navigateEpisode(direction); };
+    if (videoPanel) onVideoPanelChange(videoPanel, false, select);
+    else select();
+  };
   const dialog = useModalDialog(onClose, {
     fallbackFocus: () => imageCardById(image.id)?.querySelector<HTMLElement>(".photo-card-open") ?? null,
   });
+  const lastPanel = useRef({ name: videoPanel, imageId: image.id });
+  useLayoutEffect(() => {
+    const previous = lastPanel.current;
+    lastPanel.current = { name: videoPanel, imageId: image.id };
+    if (previous.imageId === image.id && previous.name && !videoPanel) {
+      dialog.ref.current?.querySelector<HTMLElement>(panelTriggers[previous.name])?.focus({ preventScroll: true });
+    }
+  }, [dialog.ref, image.id, videoPanel]);
 
   useEffect(() => {
     stopMediaPreview();
@@ -94,7 +103,6 @@ export function VideoViewer({ images, activeIndex, hasMore, loadingMore, onLoadM
     detailsVisible.current = false;
     setDetails(false);
     setMenu(false);
-    setEpisodesOpen(false);
     setFindingNext(false);
     navigationJob.current = null;
     setCapturing(false);
@@ -166,10 +174,9 @@ export function VideoViewer({ images, activeIndex, hasMore, loadingMore, onLoadM
       onKeyDown={event => {
         event.stopPropagation();
         if (event.defaultPrevented) return;
-        if (event.key === "Escape" && episodesOpen) {
+        if (event.key === "Escape" && videoPanel) {
           event.preventDefault();
-          setEpisodesOpen(false);
-          dialog.ref.current?.querySelector<HTMLElement>(".video-episodes-toggle")?.focus({ preventScroll: true });
+          onVideoPanelChange(videoPanel, false);
           return;
         }
         if (event.key === "Escape" && (dialog.ref.current?.scrollTop ?? 0) > 2) {
@@ -178,7 +185,7 @@ export function VideoViewer({ images, activeIndex, hasMore, loadingMore, onLoadM
           return;
         }
         if ((event.target as HTMLElement).matches("input, select, textarea")) return;
-        if (event.altKey) {
+        if (event.altKey && !videoPanel) {
           if (event.key === "ArrowLeft" && previousEpisode) { event.preventDefault(); void navigateEpisode(-1); }
           if (event.key === "ArrowRight" && canNext && !waitingForNext) { event.preventDefault(); void navigateEpisode(1); }
         } else if (event.key === "PageDown" && !details) {
@@ -187,41 +194,32 @@ export function VideoViewer({ images, activeIndex, hasMore, loadingMore, onLoadM
           event.preventDefault(); returnToPlayback();
         }
       }}>
-      <VideoPlayback source={image.playback ?? viewerOriginalUrl(image)} prepared={Boolean(image.playback)} autoPlay
-        playbackRequest={slideshowRequest}
-        suspended={slideshowRequest > 0 && !slideshowRunning}
-        onPlaybackState={state => setPlayback({ id: image.id, state })}
-        onUserPlaybackChange={playing => { if (slideshowRequest) setPaused(!playing); }}
+      <VideoPlayback source={viewerOriginalUrl(image)} autoPlay
         downloadSource={viewerOriginalUrl(image)} name={image.name} poster={viewerThumbnailUrl(image)}
         durationHint={image.video?.duration ?? 0} playerRef={videoRef} onState={setState} keepControlsVisible={menu || episodesOpen}
+        panel={videoPanel} onPanelChange={onVideoPanelChange} panelNavigation={panelNavigation}
         header={<header className="video-viewer-header video-controls-region">
           <h1 className="video-viewer-title" title={image.name}>{image.name.replace(/\.[^.]+$/, "") || image.name}</h1>
-          <button type="button" className="video-control video-return viewer-close" aria-label="关闭查看器" title="关闭查看器 (Esc)" onClick={onClose}
-            data-slideshow-playing={slideshowRequest > 0 && slideshowPlaying}
-            aria-description={slideshowRequest > 0 ? slideshowPlaying ? "幻灯片播放中" : "幻灯片已暂停" : undefined}>
+          <button type="button" className="video-control video-return viewer-close" aria-label="返回视频封面" title="返回视频封面 (Esc)" onClick={onClose}>
             <X size={26} strokeWidth={2.1} />
           </button>
         </header>}
         previousControl={previousEpisode && <button type="button" className="video-control video-previous" aria-label="上一集"
-          data-tooltip="上一集 · Alt + ←" onClick={() => { void navigateEpisode(-1); }}><SkipBack size={20} strokeWidth={1.6} /></button>}
+          data-tooltip="上一集 · Alt + ←" onClick={() => selectAdjacentEpisode(-1)}><SkipBack size={20} strokeWidth={1.6} /></button>}
         nextControl={canNext && <button type="button" className="video-control video-next" aria-label="下一集"
-          data-tooltip="下一集 · Alt + →" disabled={waitingForNext} onClick={() => { void navigateEpisode(1); }}>
+          data-tooltip="下一集 · Alt + →" disabled={waitingForNext} onClick={() => selectAdjacentEpisode(1)}>
           {waitingForNext ? <LoaderCircle size={18} className="spin" /> : <SkipForward size={20} strokeWidth={1.6} />}
         </button>}
         options={<VideoEpisodes images={images} activeId={image.id} hasMore={hasMore} loadingMore={loadingMore}
-          open={episodesOpen} onOpenChange={setEpisodesOpen} onSelect={onOpenImage} />}
+          open={episodesOpen} onOpenChange={open => onVideoPanelChange("episodes", open)} panelNavigation={panelNavigation}
+          onSelect={episode => onVideoPanelChange("episodes", false, () => onSelectEpisode(episode))} />}
         contextMenu={<ImageCardActions key={image.id} image={image} selected={selectedIds?.has(image.id)} selectionDisabled={selectionDisabled} onMenuChange={menuChanged} similarDisabled={state !== "ready"}
           onSelect={onSelectImage ? () => onSelectImage(image) : undefined}
           onAction={action => {
-            if (action === "view") { returnToPlayback(); videoRef.current?.play(); }
-            else if (action === "slideshow") { returnToPlayback(); onOpenImage(image, action); }
+            if (action === "view") returnToPlayback();
+            else if (action === "slideshow") onOpenImage(image, action);
             else void showDetails(action === "similar" ? "similar" : "details");
           }} />} />
-      {slideshowRequest > 0 && <ViewerSlideshow key={slideshowRequest} viewerRef={dialog.ref}
-        images={images} activeIndex={activeIndex} hasMore={hasMore} onLoadMore={onLoadMoreImages}
-        ready={state === "ready" || state === "failed"} mediaState={playbackState}
-        blocked={details || menu || episodesOpen || capturing}
-        onPlayingChange={setSlideshowPlaying} onPlaybackChange={setSlideshowRunning} onOpen={onOpenImage} />}
       <section ref={detailsRef} className="viewer-details-page video-viewer-details" aria-label="视频信息" tabIndex={-1} data-details-image-name={image.name}>
         <div className="viewer-details-inner">
           <header className="video-details-toolbar">

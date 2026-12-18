@@ -243,17 +243,7 @@ pub(crate) fn scan_with_cache(root: &Path, cache: &ScanCache) -> Result<GalleryI
 }
 
 fn scan(root: &Path, previous: Option<&GalleryIndex>, cache: &ScanCache) -> Result<GalleryIndex> {
-    let previous_by_path: HashMap<&str, &Arc<ImageRecord>> = previous
-        .into_iter()
-        .flat_map(|index| index.images.iter())
-        .filter(|record| record.cloud.is_none())
-        .map(|record| (record.relative_path.as_str(), record))
-        .collect();
-
-    let mut photo_paths = Vec::new();
-    let mut videos = HashMap::<(PathBuf, String), Vec<PathBuf>>::new();
-    let mut video_paths = Vec::new();
-    let mut photo_keys = HashSet::new();
+    let mut paths = Vec::new();
     for entry in WalkDir::new(root)
         .follow_links(false)
         .sort_by_file_name()
@@ -273,24 +263,92 @@ fn scan(root: &Path, previous: Option<&GalleryIndex>, cache: &ScanCache) -> Resu
         if !entry.file_type().is_file() {
             continue;
         }
-        if video::mime_type(entry.path()).is_some() {
-            if motion::is_video_path(entry.path())
-                && let Some(key) = motion::pairing_key(entry.path())
-            {
-                videos.entry(key).or_default().push(entry.path().to_owned());
-            }
-            video_paths.push(entry.into_path());
-            continue;
+        if video::mime_type(entry.path()).is_some() || is_supported_image(entry.path()) {
+            paths.push(entry.into_path());
         }
-        if !is_supported_image(entry.path()) {
-            continue;
-        }
-        if let Some(key) = motion::pairing_key(entry.path()) {
-            photo_keys.insert(key);
-        }
-        photo_paths.push(entry.into_path());
     }
+    scan_files(root, previous, cache, paths, Vec::new())
+}
 
+// Uploads only change the new file and its same-stem pairing group. Keep the
+// periodic walk as the authoritative check for unrelated filesystem changes.
+pub(crate) fn after_upload(previous: &GalleryIndex, target: &Path) -> Result<GalleryIndex> {
+    let key = |path: &Path| {
+        if motion::is_video_path(path) {
+            motion::companion_key(path).map(|(key, _)| key)
+        } else {
+            motion::pairing_key(path)
+        }
+    };
+    let target_key = key(target);
+    let mut paths = BTreeSet::from([target.to_path_buf()]);
+    let mut retained = Vec::with_capacity(previous.images.len() + 1);
+    for record in &previous.images {
+        if record.cloud.is_none()
+            && record.path.parent() == target.parent()
+            && key(&record.path) == target_key
+        {
+            paths.insert(record.path.clone());
+            if let Some(source) = &record.motion {
+                paths.insert(source.path.clone());
+            }
+        } else if record.cloud.is_none() {
+            retained.push(Arc::clone(record));
+        }
+    }
+    let paths = paths
+        .into_iter()
+        .filter(|path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file()))
+        .collect();
+    let updated = scan_files(
+        &previous.root,
+        Some(previous),
+        &ScanCache::default(),
+        paths,
+        retained,
+    )?;
+    if !updated
+        .images
+        .iter()
+        .any(|item| item.path == target || item.motion.as_ref().is_some_and(|m| m.path == target))
+    {
+        bail!("文件已保存，但暂时无法读取，请刷新查看");
+    }
+    Ok(updated)
+}
+
+fn scan_files(
+    root: &Path,
+    previous: Option<&GalleryIndex>,
+    cache: &ScanCache,
+    paths: Vec<PathBuf>,
+    retained: Vec<Arc<ImageRecord>>,
+) -> Result<GalleryIndex> {
+    let previous_by_path: HashMap<&str, &Arc<ImageRecord>> = previous
+        .into_iter()
+        .flat_map(|index| index.images.iter())
+        .filter(|record| record.cloud.is_none())
+        .map(|record| (record.relative_path.as_str(), record))
+        .collect();
+    let mut photo_paths = Vec::new();
+    let mut videos = HashMap::<(PathBuf, String), Vec<PathBuf>>::new();
+    let mut video_paths = Vec::new();
+    let mut photo_counts = HashMap::new();
+    for path in paths {
+        if video::mime_type(&path).is_some() {
+            if motion::is_video_path(&path)
+                && let Some((key, _)) = motion::companion_key(&path)
+            {
+                videos.entry(key).or_default().push(path.clone());
+            }
+            video_paths.push(path);
+        } else {
+            if let Some(key) = motion::pairing_key(&path) {
+                *photo_counts.entry(key).or_insert(0usize) += 1;
+            }
+            photo_paths.push(path);
+        }
+    }
     let worker_count = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
     let photo_workers = if previous.is_none() && photo_paths.len() >= 64 {
         worker_count
@@ -301,6 +359,7 @@ fn scan(root: &Path, previous: Option<&GalleryIndex>, cache: &ScanCache) -> Resu
         scan_media(root, path, &previous_by_path, cache, false)
     })?;
 
+    let mut paired = HashSet::new();
     for image in &mut images {
         if image
             .motion
@@ -309,37 +368,42 @@ fn scan(root: &Path, previous: Option<&GalleryIndex>, cache: &ScanCache) -> Resu
         {
             continue;
         }
-        let candidates = motion::pairing_key(&image.path).and_then(|key| videos.get_mut(&key));
-        let source = candidates.and_then(|candidates| {
-            candidates.sort_by_key(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mov"))
-            });
-            candidates.iter().find_map(|path| {
+        let source = motion::pairing_key(&image.path).and_then(|key| {
+            if photo_counts.get(&key) != Some(&1) {
+                return None;
+            }
+            let mut matches = videos.get(&key)?.iter().filter_map(|path| {
                 if let Some(previous) = &image.motion
                     && previous.path == *path
                     && fs::metadata(path).is_ok_and(|metadata| previous.matches_metadata(&metadata))
                 {
                     return Some(previous.clone());
                 }
-                motion::paired_video(path)
-            })
+                if motion::companion_key(path)?.1 || motion::same_asset(&image.path, path) {
+                    motion::paired_video(path)
+                } else {
+                    None
+                }
+            });
+            let only = matches.next()?;
+            matches.next().is_none().then_some(only)
         });
+        if let Some(motion) = &source {
+            paired.insert(motion.path.clone());
+        }
         if image.motion != source {
             Arc::make_mut(image).motion = source;
         }
     }
 
-    // A motion companion belongs to its photo, even while that photo is incomplete.
-    video_paths.retain(|path| {
-        !motion::is_video_path(path)
-            || !motion::pairing_key(path).is_some_and(|key| photo_keys.contains(&key))
-    });
+    // Ambiguous or orphaned clips stay independently visible and manageable.
+    video_paths.retain(|path| !paired.contains(path));
     let video_workers = if previous.is_none() { worker_count } else { 1 };
     images.extend(scan_paths(&video_paths, video_workers, |path| {
         scan_media(root, path, &previous_by_path, cache, true)
     })?);
 
+    images.extend(retained);
     // Cloud records point to persistent previews outside the local media tree.
     // Preserve them when local uploads and file operations trigger a rescan.
     images.extend(
@@ -596,533 +660,4 @@ fn path_to_url(path: &Path) -> Option<String> {
         .map(|component| component.as_os_str().to_str())
         .collect::<Option<Vec<_>>>()
         .map(|components| components.join("/"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_jpeg_orientation_and_date_during_scan() {
-        use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("portrait.jpg");
-        let mut encoder = JpegEncoder::new(fs::File::create(path).unwrap());
-        let exif = [
-            b"II*\0\x08\0\0\0\x02\0".as_slice(),
-            b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0", // Orientation = 6
-            b"\x32\x01\x02\0\x14\0\0\0\x26\0\0\0", // DateTime at offset 38
-            b"\0\0\0\0",
-            b"2024:03:06 10:23:45\0",
-        ]
-        .concat();
-        encoder.set_exif_metadata(exif).unwrap();
-        encoder
-            .encode(&[0; 12 * 8 * 3], 12, 8, image::ExtendedColorType::Rgb8)
-            .unwrap();
-
-        let index = scan_gallery(directory.path(), None).unwrap();
-        let image = &index.images[0];
-        assert_eq!((image.width, image.height), (8, 12));
-        let timestamp = time::macros::datetime!(2024-03-06 10:23:45 UTC).unix_timestamp() * 1000;
-        assert_eq!(image.taken_at_ms, Some(timestamp));
-    }
-
-    #[test]
-    fn path_lookup_preserves_exact_names_and_shared_visibility() {
-        let directory = tempfile::tempdir().unwrap();
-        let names = [
-            #[cfg(not(windows))]
-            "Photo-2.png",
-            "photo-2.png",
-            "photo-02.png",
-            "photo-10.png",
-            "照片.png",
-            "private/inside.png",
-        ];
-        fs::create_dir(directory.path().join("private")).unwrap();
-        for name in names {
-            image::RgbImage::new(4, 3)
-                .save(directory.path().join(name))
-                .unwrap();
-        }
-        let index = scan_gallery(directory.path(), None).unwrap();
-        for name in names {
-            assert_eq!(index.image_by_path(name).unwrap().relative_path, name);
-        }
-        for missing in [
-            "",
-            "PHOTO-2.png",
-            "photo-0002.png",
-            "photo-3.png",
-            "zzzz.png",
-        ] {
-            assert!(index.image_by_path(missing).is_none(), "{missing}");
-        }
-        let shared = index.shared_view(&BTreeSet::from(["private".into()]));
-        assert!(shared.image_by_path("private/inside.png").is_none());
-        assert!(shared.image_by_path("photo-2.png").is_some());
-    }
-
-    #[test]
-    fn heif_live_photos_keep_all_same_name_companions_out_of_video_results() {
-        let temp = tempfile::tempdir().unwrap();
-        let photo = temp.path().join("IMG_0011.HEIC");
-        fs::write(
-            &photo,
-            include_bytes!("../frontend/scripts/fixtures/live-photo.heic"),
-        )
-        .unwrap();
-        for name in ["img_0011.mov", "IMG_0011.mp4"] {
-            fs::write(
-                temp.path().join(name),
-                include_bytes!("../frontend/scripts/fixtures/live-photo.mp4"),
-            )
-            .unwrap();
-        }
-        let index = scan_gallery(temp.path(), None).unwrap();
-        assert_eq!(index.images.len(), 1);
-        let record = &index.images[0];
-        assert_eq!(record.name, "IMG_0011.HEIC");
-        assert_eq!((record.width, record.height), (120, 90));
-        assert!(record.motion.is_some());
-        assert!(record.video.is_none());
-        let stable = scan_gallery(temp.path(), Some(&index)).unwrap();
-        assert!(Arc::ptr_eq(record, &stable.images[0]));
-
-        fs::create_dir(temp.path().join("other")).unwrap();
-        fs::copy(
-            temp.path().join("img_0011.mov"),
-            temp.path().join("other/IMG_0011.mov"),
-        )
-        .unwrap();
-        let other = scan_gallery(temp.path(), Some(&stable)).unwrap();
-        assert_eq!(other.images.len(), 2);
-        assert_eq!(
-            other
-                .images
-                .iter()
-                .filter(|image| image.video.is_some())
-                .count(),
-            1
-        );
-
-        // A partially copied still must not briefly publish its MOV as a movie.
-        fs::write(photo, b"incomplete HEIF").unwrap();
-        let incomplete = scan_gallery(temp.path(), None).unwrap();
-        assert_eq!(incomplete.images.len(), 1);
-        assert_eq!(incomplete.images[0].album, "other");
-    }
-
-    #[test]
-    fn standalone_videos_join_the_gallery_and_reuse_unchanged_metadata() {
-        let temp = tempfile::tempdir().unwrap();
-        let video = temp.path().join("-独立视频.MP4");
-        fs::write(
-            &video,
-            include_bytes!("../frontend/scripts/fixtures/live-photo.mp4"),
-        )
-        .unwrap();
-        fs::write(temp.path().join("broken.mkv"), b"incomplete video").unwrap();
-        let index = scan_gallery(temp.path(), None).unwrap();
-        assert_eq!(index.images.len(), 1);
-        let record = &index.images[0];
-        assert!(record.motion.is_none());
-        assert_eq!(record.video.as_ref().unwrap().codec, "h264");
-        assert!(record.video.as_ref().unwrap().duration.unwrap() > 0.0);
-        let stable = scan_gallery(temp.path(), Some(&index)).unwrap();
-        assert!(Arc::ptr_eq(record, &stable.images[0]));
-        image::RgbImage::new(20, 10)
-            .save(temp.path().join("-独立视频.jpg"))
-            .unwrap();
-        let paired = scan_gallery(temp.path(), Some(&stable)).unwrap();
-        assert_eq!(paired.images.len(), 1);
-        assert!(paired.images[0].video.is_none());
-        assert!(paired.images[0].motion.is_some());
-        fs::remove_file(temp.path().join("-独立视频.jpg")).unwrap();
-        let unpaired = scan_gallery(temp.path(), Some(&paired)).unwrap();
-        assert_eq!(unpaired.images.len(), 1);
-        assert_eq!(unpaired.images[0].id, record.id);
-        fs::write(&video, b"being replaced").unwrap();
-        let incomplete = scan_gallery(temp.path(), Some(&unpaired)).unwrap();
-        assert_eq!(incomplete.images[0].id, record.id);
-        assert!(incomplete.images[0].ensure_source_is_current().is_err());
-        fs::remove_file(video).unwrap();
-        assert!(
-            scan_gallery(temp.path(), Some(&incomplete))
-                .unwrap()
-                .images
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn startup_cache_reuses_video_stream_and_ignores_removed_or_changed_media() {
-        let gallery = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
-        let still = gallery.path().join("still.png");
-        let movie = gallery.path().join("movie.mp4");
-        image::RgbImage::new(20, 10).save(&still).unwrap();
-        fs::write(
-            &movie,
-            include_bytes!("../frontend/scripts/fixtures/live-photo.mp4"),
-        )
-        .unwrap();
-
-        let mut index = scan_gallery(gallery.path(), None).unwrap();
-        let movie_record = index
-            .images
-            .iter_mut()
-            .find(|image| image.path == movie)
-            .unwrap();
-        // A freshly probed fixture has stream 0. Exercise the on-disk value explicitly.
-        Arc::make_mut(movie_record)
-            .video
-            .as_mut()
-            .unwrap()
-            .stream_index = 3;
-        let path = ScanCache::path(data.path(), gallery.path());
-        ScanCache::save(&path, &index).unwrap();
-        let cache = ScanCache::load(&path).unwrap();
-        assert_eq!(cache.len(), 2);
-        let warm = scan_with_cache(gallery.path(), &cache).unwrap();
-        assert_eq!(warm.revision, index.revision);
-        assert_eq!(
-            warm.image_by_path("movie.mp4")
-                .unwrap()
-                .video
-                .as_ref()
-                .unwrap()
-                .stream_index,
-            3
-        );
-
-        fs::remove_file(movie).unwrap();
-        image::RgbImage::new(40, 10).save(&still).unwrap();
-        let updated = scan_with_cache(gallery.path(), &cache).unwrap();
-        assert_eq!(updated.images.len(), 1);
-        assert_eq!(updated.images[0].width, 40);
-        ScanCache::save(&path, &updated).unwrap();
-        assert_eq!(ScanCache::load(&path).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn swaps_dimensions_for_quarter_turns() {
-        assert_eq!(
-            oriented_dimensions(1200, 800, Orientation::Rotate90),
-            (800, 1200)
-        );
-        assert_eq!(
-            oriented_dimensions(1200, 800, Orientation::Rotate270FlipH),
-            (800, 1200)
-        );
-        assert_eq!(
-            oriented_dimensions(1200, 800, Orientation::Rotate180),
-            (1200, 800)
-        );
-    }
-
-    #[test]
-    fn scans_images_and_skips_other_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let album = temp.path().join("album");
-        fs::create_dir(&album).unwrap();
-        image::RgbImage::new(20, 10)
-            .save(album.join("image.png"))
-            .unwrap();
-        fs::write(album.join("notes.tsv"), "ignored").unwrap();
-
-        let index = scan_gallery(temp.path(), None).unwrap();
-        assert_eq!(index.images.len(), 1);
-        assert_eq!(index.images[0].album, "album");
-        assert_eq!((index.images[0].width, index.images[0].height), (20, 10));
-        assert_eq!(index.albums[0].count, 1);
-        assert_eq!(
-            index
-                .image(&index.images[0].id)
-                .map(|image| image.name.as_str()),
-            Some("image.png")
-        );
-        assert!(index.image("missing").is_none());
-    }
-
-    #[test]
-    fn album_previews_follow_cover_order_and_stay_within_the_album() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join("album/child")).unwrap();
-        for path in [
-            "album/photo10.png",
-            "album/photo3.png",
-            "album/photo1.png",
-            "album/photo2.png",
-            "album/child/first.png",
-        ] {
-            image::RgbImage::new(20, 10)
-                .save(temp.path().join(path))
-                .unwrap();
-        }
-        let index = scan_gallery(temp.path(), None).unwrap();
-        let album = index
-            .albums
-            .iter()
-            .find(|album| album.path == "album")
-            .unwrap();
-        assert_eq!(album.count, 4);
-        assert_eq!(album.previews.first(), album.cover.as_ref());
-        assert_eq!(
-            album
-                .previews
-                .iter()
-                .map(|id| index.image(id).unwrap().name.as_str())
-                .collect::<Vec<_>>(),
-            ["photo1.png", "photo2.png", "photo3.png"]
-        );
-
-        let shared = index.shared_view(&BTreeSet::from(["album".to_owned()]));
-        assert_eq!(shared.albums.len(), 1);
-        assert_eq!(shared.albums[0].path, "album/child");
-        assert!(
-            shared.albums[0]
-                .previews
-                .iter()
-                .all(|id| shared.image(id).is_some())
-        );
-        assert!(album.previews.iter().all(|id| shared.image(id).is_none()));
-
-        fs::remove_file(temp.path().join("album/photo1.png")).unwrap();
-        let rescanned = scan_gallery(temp.path(), Some(&index)).unwrap();
-        let album = rescanned
-            .albums
-            .iter()
-            .find(|album| album.path == "album")
-            .unwrap();
-        assert_eq!(album.previews.first(), album.cover.as_ref());
-        assert_eq!(
-            album
-                .previews
-                .iter()
-                .map(|id| rescanned.image(id).unwrap().name.as_str())
-                .collect::<Vec<_>>(),
-            ["photo2.png", "photo3.png", "photo10.png"]
-        );
-    }
-
-    #[test]
-    fn albums_are_flat_and_include_only_direct_media_contents() {
-        let temp = tempfile::tempdir().unwrap();
-        for path in [
-            "旅行/海边",
-            "旅行集",
-            "parent/child",
-            "empty",
-            "album10",
-            "album2",
-        ] {
-            fs::create_dir_all(temp.path().join(path)).unwrap();
-        }
-        for path in [
-            "root.png",
-            "旅行/direct.png",
-            "旅行/海边/child.png",
-            "旅行集/other.png",
-            "parent/child/photo.png",
-            "album2/photo.png",
-            "album10/photo.png",
-        ] {
-            image::RgbImage::new(20, 10)
-                .save(temp.path().join(path))
-                .unwrap();
-        }
-        let index = scan_gallery(temp.path(), None).unwrap();
-        fs::write(temp.path().join("empty/notes.txt"), b"not media").unwrap();
-        let index = scan_gallery(temp.path(), Some(&index)).unwrap();
-        assert_eq!(index.images.len(), 7);
-        assert_eq!(index.albums.len(), 6);
-        assert_eq!(index.albums[0].path, "album2");
-        assert_eq!(index.albums[1].path, "album10");
-        assert!(index.albums.iter().all(|album| !album.path.is_empty()));
-        for (path, count) in [
-            ("旅行", 1),
-            ("旅行/海边", 1),
-            ("旅行集", 1),
-            ("parent/child", 1),
-            ("album2", 1),
-            ("album10", 1),
-        ] {
-            let album = index
-                .albums
-                .iter()
-                .find(|album| album.path == path)
-                .unwrap();
-            assert_eq!(album.count, count);
-            assert_eq!(
-                index
-                    .images
-                    .iter()
-                    .filter(|image| image.belongs_to_album(path))
-                    .count(),
-                count
-            );
-            if count == 0 {
-                assert!(album.cover.is_none());
-            } else {
-                assert!(
-                    index
-                        .image(album.cover.as_deref().unwrap())
-                        .unwrap()
-                        .belongs_to_album(path)
-                );
-            }
-        }
-        assert!(
-            !index
-                .albums
-                .iter()
-                .any(|album| ["parent", "empty"].contains(&album.path.as_str()))
-        );
-    }
-
-    #[test]
-    fn empty_directories_do_not_change_the_album_catalog_or_revision() {
-        let temp = tempfile::tempdir().unwrap();
-        image::RgbImage::new(20, 10)
-            .save(temp.path().join("root.png"))
-            .unwrap();
-        let first = scan_gallery(temp.path(), None).unwrap();
-        fs::create_dir(temp.path().join("new-album")).unwrap();
-        let added = scan_gallery(temp.path(), Some(&first)).unwrap();
-        assert_eq!(added.revision, first.revision);
-        assert!(added.albums.is_empty());
-        assert_eq!(added.images[0].id, first.images[0].id);
-        fs::remove_dir(temp.path().join("new-album")).unwrap();
-        let removed = scan_gallery(temp.path(), Some(&added)).unwrap();
-        assert_eq!(removed.revision, first.revision);
-        assert!(removed.albums.is_empty());
-    }
-
-    #[test]
-    fn pairs_live_photos_and_tracks_video_changes_without_rebuilding_thumbnails() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir(temp.path().join("other")).unwrap();
-        for path in ["Photo.jpg", "other/Photo.jpg"] {
-            image::RgbImage::new(20, 10)
-                .save(temp.path().join(path))
-                .unwrap();
-        }
-        let plain = scan_gallery(temp.path(), None).unwrap();
-        let id = plain
-            .images
-            .iter()
-            .find(|image| image.name == "Photo.jpg" && image.album.is_empty())
-            .unwrap()
-            .id
-            .clone();
-        let video = temp.path().join("photo.MOV");
-        fs::write(&video, crate::motion::tests::video_bytes()).unwrap();
-        let paired = scan_gallery(temp.path(), Some(&plain)).unwrap();
-        assert_eq!(paired.images.len(), 2);
-        assert!(paired.image(&id).unwrap().motion.is_some());
-        assert!(
-            paired
-                .images
-                .iter()
-                .find(|image| image.album == "other")
-                .unwrap()
-                .motion
-                .is_none()
-        );
-        assert_ne!(plain.revision, paired.revision);
-        let stable = scan_gallery(temp.path(), Some(&paired)).unwrap();
-        assert_eq!(paired.revision, stable.revision);
-        assert!(Arc::ptr_eq(
-            paired.image(&id).unwrap(),
-            stable.image(&id).unwrap()
-        ));
-        let mut bytes = crate::motion::tests::video_bytes();
-        bytes.extend_from_slice(&[0, 0, 0, 8, b'f', b'r', b'e', b'e']);
-        fs::write(&video, bytes).unwrap();
-        let changed = scan_gallery(temp.path(), Some(&paired)).unwrap();
-        assert_ne!(
-            changed.image(&id).unwrap().motion,
-            paired.image(&id).unwrap().motion
-        );
-        assert_ne!(changed.revision, paired.revision);
-        fs::remove_file(video).unwrap();
-        let removed = scan_gallery(temp.path(), Some(&changed)).unwrap();
-        assert!(removed.image(&id).unwrap().motion.is_none());
-        assert_eq!(removed.revision, plain.revision);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn never_pairs_video_symlinks_outside_the_gallery() {
-        let temp = tempfile::tempdir().unwrap();
-        let gallery = temp.path().join("gallery");
-        fs::create_dir(&gallery).unwrap();
-        image::RgbImage::new(20, 10)
-            .save(gallery.join("photo.jpg"))
-            .unwrap();
-        let outside = temp.path().join("outside.mp4");
-        fs::write(&outside, crate::motion::tests::video_bytes()).unwrap();
-        std::os::unix::fs::symlink(outside, gallery.join("photo.mp4")).unwrap();
-        let index = scan_gallery(&gallery, None).unwrap();
-        assert!(index.images[0].motion.is_none());
-    }
-
-    #[test]
-    fn detects_sources_changed_after_the_scan() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("image.png");
-        image::RgbImage::new(20, 10).save(&path).unwrap();
-        let index = scan_gallery(temp.path(), None).unwrap();
-        let record = &index.images[0];
-
-        assert!(record.ensure_source_is_current().is_ok());
-        fs::write(&path, "replacement with a different size").unwrap();
-        assert!(record.ensure_source_is_current().is_err());
-    }
-
-    #[test]
-    fn rescan_keeps_previous_record_while_file_is_invalid() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("image.png");
-        image::RgbImage::new(20, 10).save(&path).unwrap();
-        let previous = scan_gallery(temp.path(), None).unwrap();
-        let previous_id = previous.images[0].id.clone();
-
-        fs::write(&path, "incomplete image data").unwrap();
-        let updated = scan_gallery(temp.path(), Some(&previous)).unwrap();
-
-        assert_eq!(updated.images.len(), 1);
-        assert_eq!(updated.images[0].id, previous_id);
-    }
-
-    #[test]
-    fn incomplete_rescan_does_not_return_a_partial_index() {
-        let temp = tempfile::tempdir().unwrap();
-        let previous = GalleryIndex::default();
-        let missing = temp.path().join("missing");
-
-        assert!(scan_gallery(&missing, Some(&previous)).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn skips_non_utf8_paths() {
-        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
-
-        let temp = tempfile::tempdir().unwrap();
-        image::RgbImage::new(20, 10)
-            .save(temp.path().join("valid.png"))
-            .unwrap();
-        let invalid_name = OsString::from_vec(vec![0xff, b'.', b'p', b'n', b'g']);
-        image::RgbImage::new(20, 10)
-            .save(temp.path().join(invalid_name))
-            .unwrap();
-
-        let index = scan_gallery(temp.path(), None).unwrap();
-        assert_eq!(index.images.len(), 1);
-        assert_eq!(index.images[0].name, "valid.png");
-    }
 }

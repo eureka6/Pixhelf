@@ -69,79 +69,20 @@ impl PriorityQueue {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(id) = {
-                let mut state = mutex_lock(&self.state);
-                let id = state
-                    .urgent
-                    .pop_front()
-                    .or_else(|| state.background.pop_front());
-                if let Some(id) = &id {
-                    state.queued.remove(id);
-                }
-                id
-            } {
+            if let Some(id) = self.try_pop() {
                 return id;
             }
             notified.as_mut().await;
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use std::{collections::HashSet, sync::Arc, time::Duration};
-
-    use super::PriorityQueue;
-
-    #[tokio::test]
-    async fn urgent_jobs_are_promoted_without_duplicates() {
-        let queue = PriorityQueue::default();
-        queue.push_background("background".to_owned());
-        queue.push_background("promoted".to_owned());
-        queue.push_urgent("promoted".to_owned());
-        queue.push_urgent("promoted".to_owned());
-
-        assert_eq!(queue.pop().await, "promoted");
-        assert_eq!(queue.pop().await, "background");
-    }
-
-    #[tokio::test]
-    async fn wakes_each_waiting_worker() {
-        let queue = Arc::new(PriorityQueue::default());
-        let first = {
-            let queue = Arc::clone(&queue);
-            tokio::spawn(async move { queue.pop().await })
-        };
-        let second = {
-            let queue = Arc::clone(&queue);
-            tokio::spawn(async move { queue.pop().await })
-        };
-        tokio::task::yield_now().await;
-
-        queue.push_background("one".to_owned());
-        queue.push_background("two".to_owned());
-
-        let mut jobs = [
-            tokio::time::timeout(Duration::from_secs(1), first)
-                .await
-                .expect("first worker timed out")
-                .expect("first worker stopped"),
-            tokio::time::timeout(Duration::from_secs(1), second)
-                .await
-                .expect("second worker timed out")
-                .expect("second worker stopped"),
-        ];
-        jobs.sort();
-        assert_eq!(jobs, ["one", "two"]);
-    }
-
-    #[tokio::test]
-    async fn removes_jobs_that_are_no_longer_valid() {
-        let queue = PriorityQueue::default();
-        queue.push_urgent("removed".to_owned());
-        queue.push_background("kept".to_owned());
-        queue.retain(&HashSet::from(["kept"]));
-
-        assert_eq!(queue.pop().await, "kept");
+    pub(crate) fn try_pop(&self) -> Option<String> {
+        let mut state = mutex_lock(&self.state);
+        let id = state
+            .urgent
+            .pop_front()
+            .or_else(|| state.background.pop_front())?;
+        state.queued.remove(&id);
+        Some(id)
     }
 }

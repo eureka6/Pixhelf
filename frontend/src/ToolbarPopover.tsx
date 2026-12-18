@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef } from "react";
 type ToolbarPopoverProps = {
   children: ReactNode;
   autoDismiss?: boolean;
+  outsidePointerDownIgnore?: string;
   disabled?: boolean;
   closeLabel: string;
   icon: ReactNode;
@@ -22,6 +23,7 @@ type ToolbarPopoverProps = {
 export function ToolbarPopover({
   children,
   autoDismiss = false,
+  outsidePointerDownIgnore,
   disabled = false,
   closeLabel,
   icon,
@@ -78,6 +80,8 @@ export function ToolbarPopover({
     const closeFromOutside = (event: Event) => {
       const root = rootRef.current;
       if (event.target instanceof Node && root?.contains(event.target)) return;
+      if (event.type === "pointerdown" && outsidePointerDownIgnore
+        && event.target instanceof Element && event.target.closest(outsidePointerDownIgnore)) return;
 
       const activeElement = document.activeElement;
       if (activeElement instanceof HTMLElement && root?.contains(activeElement)) {
@@ -98,7 +102,7 @@ export function ToolbarPopover({
       document.removeEventListener("focusin", closeFromOutside);
       document.removeEventListener("wheel", closeFromOutside, true);
     };
-  }, [autoDismiss, onOpenChange, open]);
+  }, [autoDismiss, onOpenChange, open, outsidePointerDownIgnore]);
 
   const triggerLabel = open ? closeLabel : openLabel;
   const panel = <div

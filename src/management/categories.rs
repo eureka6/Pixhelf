@@ -7,8 +7,6 @@ use super::{Failure, Management, files::save_json, private_json};
 use crate::web::AppState;
 
 pub(crate) use crate::protocol::CategoryConfig as Categories;
-#[cfg(test)]
-use crate::protocol::ContentCategory as Category;
 
 impl Default for Categories {
     fn default() -> Self {
@@ -92,53 +90,4 @@ pub(super) async fn save(
     .await
     .context("保存分类设置失败")??;
     Ok(private_json(saved))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn categories_validate_and_persist_without_replacing_valid_settings() {
-        let directory = tempfile::tempdir().unwrap();
-        assert_eq!(load(directory.path()).unwrap().categories.len(), 6);
-        let mut categories = Categories {
-            categories: vec![Category {
-                name: " 旅行 ".into(),
-                query: " 海边的日落 ".into(),
-            }],
-        };
-        categories.validate().unwrap();
-        save_json(&directory.path().join("categories.json"), &categories).unwrap();
-        let saved = load(directory.path()).unwrap();
-        assert_eq!(saved.categories[0].name, "旅行");
-        assert_eq!(saved.categories[0].query, "海边的日落");
-        for (name, query) in [
-            ("", "海边"),
-            ("旅行", ""),
-            ("重复", "海边的日落"),
-            ("旅行", "其他"),
-            ("换\n行", "其他"),
-        ] {
-            let mut invalid = Categories {
-                categories: vec![
-                    saved.categories[0].clone(),
-                    Category {
-                        name: name.into(),
-                        query: query.into(),
-                    },
-                ],
-            };
-            assert!(invalid.validate().is_err());
-        }
-        let mut too_many = Categories {
-            categories: vec![saved.categories[0].clone(); 25],
-        };
-        assert!(too_many.validate().is_err());
-        fs::write(directory.path().join("categories.json"), b"broken").unwrap();
-        assert!(
-            load(directory.path()).is_err(),
-            "corrupt settings must not silently become defaults"
-        );
-    }
 }

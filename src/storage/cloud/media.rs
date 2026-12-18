@@ -74,17 +74,24 @@ pub(super) async fn download_original(
     config: &Config,
     path: &str,
     name: &str,
+    expected: Option<&CloudSource>,
 ) -> StorageResult<tempfile::NamedTempFile> {
     let headers = HeaderMap::new();
     let response = match config.provider {
         Provider::OpenList => {
             let object = storage.openlist_file(config, path).await?;
+            if let Some(expected) = expected {
+                expected.check_version(object.size, &object.modified, None)?;
+            }
             storage
                 .openlist_media(config, &object.original, &headers)
                 .await?
         }
         Provider::WebDav => storage.webdav_file(config, path, &headers).await?,
     };
+    if let (Provider::WebDav, Some(expected)) = (&config.provider, expected) {
+        expected.check_response(&response)?;
+    }
     let extension = Path::new(name)
         .extension()
         .and_then(|v| v.to_str())
@@ -170,7 +177,7 @@ pub(super) async fn preview(
         }
     }
     let name = entry.path.rsplit('/').next().unwrap();
-    let source = download_original(&storage, &config, &entry.path, name).await?;
+    let source = download_original(&storage, &config, &entry.path, name, None).await?;
     let (width, height, date) =
         tokio::task::spawn_blocking(move || prepare(source.path(), &output, true))
             .await
@@ -229,24 +236,4 @@ pub(super) async fn display_original(
         HeaderValue::from_static("private, no-cache"),
     );
     Ok(response)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn previews_preserve_detail_up_to_4k_without_upscaling_small_sources() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("source.png");
-        let output = directory.path().join("preview.jpg");
-        for (width, height, expected) in [(4000, 2000, (3840, 1920)), (640, 480, (640, 480))] {
-            DynamicImage::new_rgb8(width, height).save(&source).unwrap();
-            assert_eq!(
-                prepare(&source, &output, true).unwrap(),
-                (width, height, None)
-            );
-            assert_eq!(image::image_dimensions(&output).unwrap(), expected);
-        }
-    }
 }

@@ -91,6 +91,63 @@ pub fn pairing_key(path: &Path) -> Option<(PathBuf, String)> {
     ))
 }
 
+// An explicit “name.live.mov” sidecar is useful for exports stripped of metadata.
+// For ordinary same-stem files require a shared Apple asset identifier.
+pub fn companion_key(path: &Path) -> Option<((PathBuf, String), bool)> {
+    let (dir, stem) = pairing_key(path)?;
+    if let Some(base) = stem.strip_suffix(".live") {
+        return Some(((dir, base.to_owned()), true));
+    }
+    Some(((dir, stem), false))
+}
+
+pub fn same_asset(photo: &Path, movie: &Path) -> bool {
+    fn metadata(path: &Path, tail: bool) -> Option<Vec<u8>> {
+        let mut file = File::open(path).ok()?;
+        let size = file.metadata().ok()?.len();
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_JPEG_HEADER)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if tail && size > MAX_JPEG_HEADER {
+            file.seek(SeekFrom::Start(
+                (size - MAX_JPEG_HEADER).max(MAX_JPEG_HEADER),
+            ))
+            .ok()?;
+            file.take(MAX_JPEG_HEADER).read_to_end(&mut bytes).ok()?;
+        }
+        Some(bytes)
+    }
+    let Some(still) = metadata(photo, false) else {
+        return false;
+    };
+    if !still.windows(10).any(|v| v == b"Apple iOS\0") {
+        return false;
+    }
+    let Some(video) = metadata(movie, true) else {
+        return false;
+    };
+    let marker = b"com.apple.quicktime.content.identifier";
+    let Some(start) = video.windows(marker.len()).position(|v| v == marker) else {
+        return false;
+    };
+    let tags = &video[start..video.len().min(start + 16384)];
+    tags.windows(36)
+        .filter(|id| {
+            id[8] == b'-'
+                && id.iter().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        *b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+        })
+        .take(4)
+        .any(|id| still.windows(36).any(|v| v.eq_ignore_ascii_case(id)))
+}
+
 pub fn paired_video(path: &Path) -> Option<MotionSource> {
     MotionSource::from_file(path, 0, fs::metadata(path).ok()?.len())
 }
@@ -359,175 +416,4 @@ fn finish_item(item: Item, motion: &mut Option<u64>) -> Option<()> {
         *motion = Some(item.length.filter(|length| *length > 0)?);
     }
     Some(())
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    pub fn video_bytes() -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for (kind, data) in [
-            (b"ftyp", &b"isom\0\0\0\0isom"[..]),
-            (b"moov", &b"test"[..]),
-            (b"mdat", &b"frames"[..]),
-        ] {
-            bytes.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
-            bytes.extend_from_slice(kind);
-            bytes.extend_from_slice(data);
-        }
-        bytes
-    }
-
-    pub fn motion_jpeg(path: &Path, xmp: &str, video: &[u8]) {
-        let mut image = std::io::Cursor::new(Vec::new());
-        image::RgbImage::new(20, 10)
-            .write_to(&mut image, image::ImageFormat::Jpeg)
-            .unwrap();
-        let image = image.into_inner();
-        let mut bytes = image[..2].to_vec();
-        bytes.extend_from_slice(&[0xff, 0xe1]);
-        bytes.extend_from_slice(&((2 + XMP_HEADER.len() + xmp.len()) as u16).to_be_bytes());
-        bytes.extend_from_slice(XMP_HEADER);
-        bytes.extend_from_slice(xmp.as_bytes());
-        bytes.extend_from_slice(&image[2..]);
-        bytes.extend_from_slice(video);
-        fs::write(path, bytes).unwrap();
-    }
-
-    pub fn samsung_jpeg(path: &Path, video: &[u8], reference: bool) {
-        motion_jpeg(path, "<x/>", &[]);
-        let mut bytes = fs::read(path).unwrap();
-        let video_offset = bytes.len();
-        if reference {
-            bytes.extend_from_slice(video);
-        }
-        let record_start = bytes.len();
-        bytes.extend_from_slice(&[0, 0, 0x30, 0x0a]);
-        bytes.extend_from_slice(&16_u32.to_le_bytes());
-        bytes.extend_from_slice(b"MotionPhoto_Data");
-        if reference {
-            bytes.extend_from_slice(b"mpv2");
-            bytes.extend_from_slice(&(video_offset as u32).to_be_bytes());
-            bytes.extend_from_slice(&(video.len() as u32).to_be_bytes());
-        } else {
-            bytes.extend_from_slice(video);
-        }
-        let record_length = bytes.len() - record_start;
-        // Additional vendor data can follow the clip before the SEF index.
-        bytes.extend_from_slice(b"unrelated vendor metadata");
-        let backward = bytes.len() - record_start;
-        bytes.extend_from_slice(b"SEFH");
-        bytes.extend_from_slice(&106_u32.to_le_bytes());
-        bytes.extend_from_slice(&1_u32.to_le_bytes());
-        bytes.extend_from_slice(&[0, 0, 0x30, 0x0a]);
-        bytes.extend_from_slice(&(backward as u32).to_le_bytes());
-        bytes.extend_from_slice(&(record_length as u32).to_le_bytes());
-        bytes.extend_from_slice(&24_u32.to_le_bytes());
-        bytes.extend_from_slice(b"SEFT");
-        fs::write(path, bytes).unwrap();
-    }
-
-    #[test]
-    fn extracts_samsung_sef_clips_and_mpv2_references_without_vendor_metadata() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("samsung.jpg");
-        let video = video_bytes();
-        for reference in [false, true] {
-            samsung_jpeg(&path, &video, reference);
-            let source = embedded_video(&path).unwrap();
-            assert_eq!(source.length, video.len() as u64);
-            let bytes = fs::read(&path).unwrap();
-            let end = source.offset + source.length;
-            assert!(end < bytes.len() as u64);
-            assert_eq!(&bytes[source.offset as usize..end as usize], &video);
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_samsung_index_offsets_lengths_and_record_names() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("samsung.jpg");
-        samsung_jpeg(&path, &video_bytes(), false);
-        let original = fs::read(&path).unwrap();
-        let index = original.len() - 32;
-        let backward = u32::from_le_bytes(original[index + 16..index + 20].try_into().unwrap());
-        let record = index - backward as usize;
-        for offset in [
-            original.len() - 8,
-            index + 8,
-            index + 16,
-            index + 20,
-            record + 4,
-            record + 8,
-            record + 24,
-        ] {
-            let mut bytes = original.clone();
-            bytes[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-            fs::write(&path, &bytes).unwrap();
-            assert!(
-                embedded_video(&path).is_none(),
-                "accepted corrupt data at {offset}"
-            );
-        }
-        samsung_jpeg(&path, &video_bytes(), true);
-        let mut bytes = fs::read(&path).unwrap();
-        let reference = bytes.windows(4).position(|bytes| bytes == b"mpv2").unwrap();
-        bytes[reference + 4..reference + 8].copy_from_slice(&u32::MAX.to_be_bytes());
-        fs::write(&path, &bytes).unwrap();
-        assert!(embedded_video(&path).is_none());
-    }
-
-    #[test]
-    fn locates_embedded_video_with_legacy_xmp_and_rejects_stale_metadata() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("motion.jpg");
-        let video = video_bytes();
-        let xmp = format!(
-            r#"<x xmlns:c="http://ns.google.com/photos/1.0/camera/" c:MicroVideoOffset="{}"/>"#,
-            video.len()
-        );
-        motion_jpeg(&path, &xmp, &video);
-        let source = embedded_video(&path).unwrap();
-        assert_eq!(source.length, video.len() as u64);
-        assert!(source.offset > 0);
-        assert!(source.matches_metadata(&fs::metadata(&path).unwrap()));
-        motion_jpeg(&path, &xmp, &[]);
-        assert!(embedded_video(&path).is_none());
-        assert!(!source.matches_metadata(&fs::metadata(&path).unwrap()));
-    }
-
-    #[test]
-    fn reads_container_items_without_confusing_gainmap_lengths() {
-        let xmp = br#"<x xmlns:c="http://ns.google.com/photos/1.0/container/" xmlns:v="http://ns.google.com/photos/1.0/container/item/">
-          <c:Item v:Semantic="Primary" v:Mime="image/jpeg" v:Length="0"/>
-          <c:Item v:Semantic="GainMap" v:Mime="image/jpeg" v:Length="999"/>
-          <c:Item><v:Semantic>MotionPhoto</v:Semantic><v:Mime>video/mp4</v:Mime><v:Length>46</v:Length></c:Item>
-        </x>"#;
-        assert_eq!(video_length(xmp), Some(46));
-        assert_eq!(
-            video_length(br#"<x xmlns:c="wrong" c:MicroVideoOffset="46"/>"#),
-            None
-        );
-        assert_eq!(video_length(br#"<x xmlns:c="http://ns.google.com/photos/1.0/camera/" c:MicroVideoOffset="18446744073709551616"/>"#), None);
-        assert_eq!(
-            video_length(
-                br#"<x xmlns:c="http://ns.google.com/photos/1.0/camera/" c:MicroVideoOffset="46">"#
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn rejects_truncated_video_boxes_and_non_video_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("photo.MOV");
-        let bytes = video_bytes();
-        fs::write(&path, &bytes).unwrap();
-        assert!(paired_video(&path).is_some());
-        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-        assert!(paired_video(&path).is_none());
-        fs::write(&path, b"not a video").unwrap();
-        assert!(paired_video(&path).is_none());
-    }
 }

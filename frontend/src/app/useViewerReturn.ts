@@ -264,7 +264,14 @@ export function useViewerReturn(viewerImageId: string | null) {
     for (const event of ["pointerdown", "wheel", "keydown"]) scrollEvents.addEventListener(event, takeOver, true);
     window.addEventListener("resize", schedule);
     window.visualViewport?.addEventListener("resize", schedule);
-    schedule();
+    if (scrollRoot && gallery && gallery.clientHeight > 0) {
+      // Restore the sticky toolbar and the original viewport before measuring
+      // the destination. The card can differ after navigating within a branch.
+      setScroll(request.fallbackScrollY);
+      complete();
+    } else {
+      schedule();
+    }
     timeoutTimer = window.setTimeout(complete, VIEWER_RETURN_TIMEOUT_MS);
 
     return () => {

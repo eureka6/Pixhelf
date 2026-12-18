@@ -1,4 +1,3 @@
-#[cfg(not(feature = "external-frontend"))]
 mod assets;
 mod auth;
 mod background;
@@ -20,11 +19,7 @@ mod support;
 mod text_search;
 mod thumbs;
 mod video;
-mod video_jobs;
 mod web;
-
-#[cfg(all(not(target_os = "linux"), feature = "external-frontend"))]
-use brotli as _;
 
 use std::{process::ExitCode, sync::Arc};
 
@@ -69,18 +64,12 @@ async fn run() -> Result<()> {
         return auth::print_password_hash();
     }
     let config = Config::from_env_and_args()?;
-    #[cfg(feature = "external-frontend")]
-    let frontend = if config.api_only {
-        None
-    } else {
-        Some(web::start_external_frontend(&config.frontend_dir).await?)
-    };
     // Fail before scanning or displaying setup instructions if the port cannot be bound.
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("cannot listen on {}", config.listen))?;
     info!(version = env!("CARGO_PKG_VERSION"), "启动 Pixhelf");
-    let thumbnails = ThumbnailManager::new_with_text_search(config.cache_dir.clone(), None)?;
+    let thumbnails = ThumbnailManager::new(config.cache_dir.clone())?;
     let state = AppState::new(
         Arc::new(RwLock::new(Arc::new(GalleryIndex::pending(
             config.gallery_dir.clone(),
@@ -100,19 +89,11 @@ async fn run() -> Result<()> {
     info!(path = %config.gallery_dir.display(), "后台扫描图库");
     let background = tokio::spawn(background::run(state, config));
 
-    let shutdown_videos = Arc::clone(&thumbnails.videos);
     axum::serve(
         listener,
         application.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        #[cfg(feature = "external-frontend")]
-        if let Some(frontend) = frontend {
-            frontend.shutdown();
-        }
-        shutdown_videos.shutdown();
-    })
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     background.abort();
     info!("Pixhelf 已停止");

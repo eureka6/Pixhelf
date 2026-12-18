@@ -238,7 +238,13 @@ pub(super) fn copy_image(root: &Path, record: &ImageRecord, destination: &str) -
                     .and_then(|value| value.to_str())
                     .map(|value| format!(".{value}"))
                     .unwrap_or_default();
-                Ok(folder.join(format!("{stem}{suffix}{extension}")))
+                let (stem, marker) =
+                    if source != &record.path && stem.to_ascii_lowercase().ends_with(".live") {
+                        stem.split_at(stem.len() - 5)
+                    } else {
+                        (stem, "")
+                    };
+                Ok(folder.join(format!("{stem}{suffix}{marker}{extension}")))
             })
             .collect::<Result<Vec<_>>>()?;
         if targets
@@ -306,74 +312,94 @@ pub(super) fn modified_ns(metadata: &fs::Metadata) -> Result<u128> {
 }
 
 pub(super) fn read_trash(root: &Path) -> Result<Vec<TrashEntry>> {
+    Ok(trash_listing(root)?.0)
+}
+
+pub(super) fn trash_listing(root: &Path) -> Result<(Vec<TrashEntry>, usize)> {
     if !root.join(TRASH).try_exists()? {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let directory = trash_directory(root, false)?;
     let mut entries = Vec::new();
+    let mut skipped = 0;
     for item in fs::read_dir(directory)? {
-        let item = item?;
+        let Ok(item) = item else {
+            skipped += 1;
+            continue;
+        };
         let name = item.file_name().to_string_lossy().into_owned();
         if !valid_id(&name) {
             continue;
         }
-        let path = checked_path(root, &format!("{TRASH}/{name}/entry.json"), false)?;
-        let entry: TrashEntry =
-            serde_json::from_slice(&fs::read(path)?).context("回收站记录损坏，请检查数据文件")?;
-        ensure!(
-            entry.id == name && (entry.album || !entry.files.is_empty()),
-            "回收站记录无效"
-        );
-        if entry.album {
-            super::validate_selection(
-                std::slice::from_ref(&entry.original_path),
-                super::SelectionKind::Albums,
-            )?;
-            for path in &entry.favorite_paths {
-                gallery_path(root, path, true)?;
-                ensure!(
-                    path == &entry.original_path
-                        || path.starts_with(&format!("{}/", entry.original_path)),
-                    "回收站收藏路径无效"
-                );
+        match read_entry(root, &name) {
+            Ok(Some(entry)) => entries.push(entry),
+            Ok(None) => (),
+            Err(error) => {
+                skipped += 1;
+                tracing::warn!(%name, %error, "已跳过异常回收站记录，保留原文件");
             }
-        }
-        for file in &entry.files {
-            gallery_path(root, &file.original, true)?;
-            if entry.album {
-                ensure!(
-                    file.original
-                        .starts_with(&format!("{}/", entry.original_path))
-                        && file.stored
-                            == format!(
-                                "content/{}",
-                                &file.original[entry.original_path.len() + 1..]
-                            ),
-                    "回收站相册路径无效"
-                );
-                checked_path(root, &format!("{TRASH}/{name}/{}", file.stored), true)?;
-                continue;
-            }
-            ensure!(
-                Path::new(&file.stored).components().count() == 1
-                    && matches!(
-                        Path::new(&file.stored).components().next(),
-                        Some(Component::Normal(_))
-                    ),
-                "回收站文件名无效"
-            );
-        }
-        if (entry.album && checked_path(root, &format!("{TRASH}/{name}/content"), true)?.is_dir())
-            || entry
-                .files
-                .iter()
-                .any(|file| root.join(TRASH).join(&name).join(&file.stored).is_file())
-        {
-            entries.push(entry);
         }
     }
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.deleted_at));
-    Ok(entries)
+    Ok((entries, skipped))
+}
+
+fn read_entry(root: &Path, name: &str) -> Result<Option<TrashEntry>> {
+    let path = checked_path(root, &format!("{TRASH}/{name}/entry.json"), false)?;
+    let entry: TrashEntry =
+        serde_json::from_slice(&fs::read(path)?).context("回收站记录损坏，请检查数据文件")?;
+    ensure!(
+        entry.id == name && (entry.album || !entry.files.is_empty()),
+        "回收站记录无效"
+    );
+    if entry.album {
+        super::validate_selection(
+            std::slice::from_ref(&entry.original_path),
+            super::SelectionKind::Albums,
+        )?;
+        for path in &entry.favorite_paths {
+            gallery_path(root, path, true)?;
+            ensure!(
+                path == &entry.original_path
+                    || path.starts_with(&format!("{}/", entry.original_path)),
+                "回收站收藏路径无效"
+            );
+        }
+    }
+    for file in &entry.files {
+        gallery_path(root, &file.original, true)?;
+        if entry.album {
+            ensure!(
+                file.original
+                    .starts_with(&format!("{}/", entry.original_path))
+                    && file.stored
+                        == format!(
+                            "content/{}",
+                            &file.original[entry.original_path.len() + 1..]
+                        ),
+                "回收站相册路径无效"
+            );
+            checked_path(root, &format!("{TRASH}/{name}/{}", file.stored), true)?;
+            continue;
+        }
+        ensure!(
+            Path::new(&file.stored).components().count() == 1
+                && matches!(
+                    Path::new(&file.stored).components().next(),
+                    Some(Component::Normal(_))
+                ),
+            "回收站文件名无效"
+        );
+    }
+    if (entry.album && checked_path(root, &format!("{TRASH}/{name}/content"), true)?.is_dir())
+        || entry
+            .files
+            .iter()
+            .any(|file| root.join(TRASH).join(&name).join(&file.stored).is_file())
+    {
+        return Ok(Some(entry));
+    }
+    Ok(None)
 }
 
 pub(super) fn new_trash_entry(
@@ -452,10 +478,23 @@ pub(super) fn restore(root: &Path, entry: &TrashEntry) -> Result<()> {
         moves.push((source, destination));
     }
     transfer(&moves)?;
-    // Only remove known metadata and an empty directory, never user contents.
-    fs::remove_file(root.join(TRASH).join(&entry.id).join("entry.json"))?;
-    fs::remove_dir(root.join(TRASH).join(&entry.id))?;
+    finish_restore(root, &entry.id);
     Ok(())
+}
+
+// The originals are already back. Retire metadata as one unit, without
+// recursively deleting anything a filesystem or user left in the directory.
+pub(super) fn finish_restore(root: &Path, id: &str) {
+    let trash = root.join(TRASH);
+    let retired = trash.join(format!("restored-{id}"));
+    let cleanup = || -> io::Result<()> {
+        fs::rename(trash.join(id), &retired)?;
+        fs::remove_file(retired.join("entry.json"))?;
+        fs::remove_dir(&retired)
+    };
+    if let Err(error) = cleanup() {
+        tracing::warn!(%id, %error, "原件已恢复，保留未清理的回收站目录");
+    }
 }
 
 pub(super) fn purge(root: &Path, entry: &TrashEntry) -> Result<()> {

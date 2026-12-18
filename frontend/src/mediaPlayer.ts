@@ -1,27 +1,23 @@
 import type AVPlayer from "@libmedia/avplayer/AVPlayer";
-import { createMediaSource } from "./mediaSource";
+import { createMediaSource, motionBlob } from "./mediaSource";
 import { mediaOrientation, type MediaOrientation } from "./mediaOrientation";
 import { encodeVideoFrame, videoFrameFromBytes, type VideoFrame } from "./videoFrame";
 
 type PlayerModule = typeof import("@libmedia/avplayer/AVPlayer");
-export type PlayerState = "preparing" | "loading" | "ready" | "playing" | "paused" | "ended" | "failed";
+export type PlayerState = "loading" | "ready" | "playing" | "paused" | "ended" | "failed";
 export type PlayerCallbacks = {
   state?: (state: PlayerState) => void;
   loaded?: (duration: number) => void;
   audioUnsupported?: (unsupported: boolean) => void;
-  autoplayBlocked?: () => void;
-  buffered?: (ranges: [number, number][]) => void;
   frame?: () => void;
   time?: (seconds: number) => void;
   error?: (error: Error) => void;
 };
 
 export type VideoPlayer = Pick<MediaPlayer, "play" | "pause" | "seek" | "volume" | "rate" | "captureFrame" | "destroy">;
-type MediaPlayerOptions = { sourceResolution?: boolean; retainBytes?: boolean; quickStart?: boolean; originalBlob?: Blob };
+type MediaPlayerOptions = { sourceResolution?: boolean; retainBytes?: boolean; quickStart?: boolean };
 
-const assetBase = import.meta.env.DEV
-  ? new URL("/assets/libmedia/", location.origin).href
-  : new URL(/* @vite-ignore */ "./libmedia/", import.meta.url).href;
+const assetBase = new URL(/* @vite-ignore */ "./libmedia/", import.meta.url).href;
 let library: Promise<PlayerModule> | undefined;
 
 function loadLibrary(): Promise<PlayerModule> {
@@ -142,8 +138,10 @@ export class MediaPlayer {
     // Completed Live Photo downloads are local files. Sending every cached
     // read through CustomIOLoader still incurs main-thread/worker round trips
     // during HEVC probing and seeking, despite issuing no HTTP requests.
-    const input = this.options.originalBlob
-      ? new File([this.options.originalBlob], filename, { type: this.options.originalBlob.type })
+    const blob = this.options.retainBytes ? await motionBlob(source, this.sourceAbort.signal) : undefined;
+    if (this.disposed) return;
+    const input = blob
+      ? new File([blob], filename, { type: blob.type })
       : createMediaSource(Player, source, filename, this.sourceAbort.signal, this.options.retainBytes);
     await engine.load(input, {
       maxProbeDuration: this.options.quickStart ? 0.1 : undefined,
@@ -318,7 +316,6 @@ export class MediaPlayer {
     this.container.hidden = true;
     this.container.remove();
     this.sourceAbort.abort();
-    this.options.originalBlob = undefined;
     void this.pending.then(async () => {
       const engine = this.engine;
       if (!engine) return;

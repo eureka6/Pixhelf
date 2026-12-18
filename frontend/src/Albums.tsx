@@ -1,4 +1,5 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { formatFileSize } from "./format";
 import type { Album } from "./types";
 import { authentication } from "./auth";
 import { BookImage, Check, Download, FolderInput, Heart, Share, Trash2, X } from "./icons";
@@ -19,7 +20,7 @@ export const Albums = forwardRef<AlbumsHandle, {
   const manager = useManagement();
   const [ids, setIds] = useState<ReadonlySet<string>>(new Set());
   const [menu, setMenu] = useState<{ album: Album; point: MenuPoint } | null>(null);
-  const [dialog, setDialog] = useState<{ kind: "move" | "trash" | "rename"; ids: string[] } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: "move" | "trash" | "rename" | "download"; ids: string[] } | null>(null);
   const visible = useMemo(() => albums?.filter(album => `${album.name}\n${album.path}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())) ?? [], [albums, search]);
   const grid = useRef<HTMLDivElement>(null), marquee = useRef<HTMLDivElement>(null);
   const [rects, setRects] = useState<{ id: string; left: number; top: number; width: number; height: number }[]>([]);
@@ -78,7 +79,7 @@ export const Albums = forwardRef<AlbumsHandle, {
   };
   const favorite = ids.size > 0 && [...ids].every(path => manager.favoriteAlbums.has(path));
   const mutable = [...ids].every(path => !path.startsWith("@openlist/"));
-  const download = (selected: string[]) => void manager.download(selected, "albums").catch(error => manager.notify(error.message, true));
+  const download = (selected: string[]) => setDialog({ kind: "download", ids: selected });
   const menuIds = menu ? ids.has(menu.album.path) && ids.size > 1 ? [...ids] : [menu.album.path] : [];
   const choose = (fn: () => void) => { closeMenu(); fn(); };
   return <section className="albums-page" aria-labelledby="albums-title">
@@ -114,28 +115,45 @@ export const Albums = forwardRef<AlbumsHandle, {
       <button type="button" role="menuitem" disabled={manager.busy || !manager.ready} onClick={() => choose(() => void run("favorite", menuIds, { favorite: !menuIds.every(path => manager.favoriteAlbums.has(path)) }))}><Heart size={17} />{menuIds.every(path => manager.favoriteAlbums.has(path)) ? "取消收藏" : "收藏相册"}</button>
       {menuIds.length === 1 && <button type="button" role="menuitemcheckbox" aria-checked={!manager.privateAlbums.has(menu.album.path)} disabled={manager.busy} onClick={() => choose(() => {
         void managementRequest("/sharing", { path: menu.album.path, shared: manager.privateAlbums.has(menu.album.path) }).then(() => manager.refresh()).catch(error => manager.notify(error.message, true));
-      })}><Share size={17} />访客分享</button>}
+      })}><Share size={17} />访客分享（仅本相册）</button>}
       <button type="button" role="menuitem" disabled={manager.busy || menuIds.some(path => path.startsWith("@openlist/"))} onClick={() => choose(() => setDialog({ kind: "move", ids: menuIds }))}><FolderInput size={17} />移动</button>
       {menuIds.length === 1 && <button type="button" role="menuitem" disabled={manager.busy || menu.album.path.startsWith("@openlist/")} onClick={() => choose(() => setDialog({ kind: "rename", ids: menuIds }))}>重命名</button>}
       <button type="button" role="menuitem" disabled={manager.busy || menuIds.some(path => path.startsWith("@openlist/"))} onClick={() => choose(() => setDialog({ kind: "trash", ids: menuIds }))}><Trash2 size={17} />删除</button>
     </ContextMenu>}
     {dialog && <AlbumDialog {...dialog} busy={manager.busy} onClose={() => setDialog(null)} onConfirm={async value => {
-      if (dialog.kind === "rename") {
+      if (dialog.kind === "download") {
+        await manager.download(dialog.ids, "albums");
+        setDialog(null);
+      } else if (dialog.kind === "rename") {
         await managementRequest("/directories", { action: "rename", path: dialog.ids[0], name: value });
         window.dispatchEvent(new CustomEvent(MANAGEMENT_CHANGED, { detail: "rename" })); setDialog(null); clear();
       } else await run(dialog.kind, dialog.ids, dialog.kind === "move" ? { destination: value } : {});
     }} />}
   </section>;
 });
-function AlbumDialog({ kind, ids, busy, onClose, onConfirm }: { kind: "move" | "trash" | "rename"; ids: string[]; busy: boolean; onClose: () => void; onConfirm: (value: string) => Promise<void> }) {
+function AlbumDialog({ kind, ids, busy, onClose, onConfirm }: { kind: "move" | "trash" | "rename" | "download"; ids: string[]; busy: boolean; onClose: () => void; onConfirm: (value: string) => Promise<void> }) {
   const [value, setValue] = useState<string | null>(kind === "rename" ? ids[0].split("/").pop() ?? "" : null);
   const [pending, setPending] = useState(false), [error, setError] = useState("");
   const dialog = useModalDialog(onClose, { dismissible: !busy && !pending });
-  const label = kind === "move" ? "移动到目录" : kind === "rename" ? "重命名" : "移入回收站";
+  const [scope, setScope] = useState<{ folders: number; media: number; other: number; bytes: number } | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    managementRequest("/album-scope", { kind: "albums", ids }, controller.signal).then(result => {
+      const counts = result as NonNullable<typeof scope>;
+      if (![counts.folders, counts.media, counts.other, counts.bytes].every(n => Number.isSafeInteger(n) && n >= 0))
+        throw new Error("无法确认相册内容，请刷新后重试");
+      if (!controller.signal.aborted) setScope(counts);
+    }).catch(reason => { if (!controller.signal.aborted) setError(reason.message); });
+    return () => controller.abort();
+  }, [ids]);
+  const label = kind === "download" ? "下载相册" : kind === "move" ? "移动到目录" : kind === "rename" ? "重命名" : "移入回收站";
   return <dialog {...dialog} className="selection-dialog" aria-labelledby="album-dialog-title"><header><h2 id="album-dialog-title">{label}</h2><button type="button" aria-label="关闭管理对话框" disabled={busy || pending} onClick={onClose}><X size={20} /></button></header>
-    <form onSubmit={event => { event.preventDefault(); if (busy || pending) return; setPending(true); setError(""); void onConfirm(value ?? "").catch(reason => setError(reason.message)).finally(() => setPending(false)); }}>
-      {kind === "move" ? <DirectoryTree value={value} onChange={setValue} disabled={busy || pending} exclude={ids} label="目标目录" /> : kind === "rename" ? <label className="settings-field">目录名称<input aria-label="目录名称" required value={value ?? ""} onChange={event => setValue(event.currentTarget.value)} maxLength={240} autoFocus /></label> : <p>所选相册将移入回收站，不会立即永久删除。</p>}
-      {error && <p role="alert">{error}</p>}<footer><button type="button" disabled={busy || pending} onClick={onClose}>取消</button><button type="submit" className="selection-confirm" disabled={busy || pending || (kind === "move" && value === null)}>{busy || pending ? "处理中…" : label}</button></footer>
+    <form onSubmit={event => { event.preventDefault(); if (busy || pending || !scope) return; setPending(true); setError(""); void onConfirm(value ?? "").catch(reason => setError(reason.message)).finally(() => setPending(false)); }}>
+      <p className="selection-summary" role="status">{scope
+        ? `包含 ${scope.folders} 个下级目录、${scope.media} 个媒体文件、${scope.other} 个其他文件，共 ${formatFileSize(scope.bytes)}。`
+        : error ? "" : "正在统计相册内容…"}</p>
+      {kind === "download" ? <p>将打包所选相册及其下级目录中的所有文件。</p> : kind === "move" ? <DirectoryTree value={value} onChange={setValue} disabled={busy || pending} exclude={ids} label="目标目录" /> : kind === "rename" ? <label className="settings-field">目录名称<input aria-label="目录名称" required value={value ?? ""} onChange={event => setValue(event.currentTarget.value)} maxLength={240} autoFocus /></label> : <p>所选相册、下级目录及其中的所有文件都会移入回收站。</p>}
+      {error && <p role="alert">{error}</p>}<footer><button type="button" disabled={busy || pending} onClick={onClose}>取消</button><button type="submit" className="selection-confirm" disabled={!scope || busy || pending || (kind === "move" && value === null)}>{busy || pending ? "处理中…" : label}</button></footer>
     </form>
   </dialog>;
 }

@@ -1,12 +1,8 @@
 [package]
 name = "pixhelf"
-version = "0.4.1-beta.2"
+version = "0.4.1-beta.3"
 edition = "2024"
 build = "build.rs"
-
-[features]
-# Test bundles load their UI from the web directory beside the executable.
-external-frontend = []
 
 [lints.rust]
 unused_crate_dependencies = "warn"
@@ -62,19 +58,13 @@ windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win
 
 [build-dependencies]
 brotli = "8.0.4"
-pixhelf-build = { path = "xtask", default-features = false }
+walkdir = "2.5.0"
 sha2 = "0.10.9"
 
 [profile.release]
 lto = "thin"
 strip = "symbols"
 
-[profile.dev]
-debug = "line-tables-only"
-
-# Asset compression runs in build.rs even for development builds.
-[profile.dev.package.brotli]
-opt-level = 3
-
-[profile.dev.package.brotli-decompressor]
+# Cargo otherwise builds the Brotli encoder used by build.rs without optimization.
+[profile.release.package.brotli]
 opt-level = 3

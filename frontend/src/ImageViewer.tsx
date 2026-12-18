@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ChevronUp,
+  Play,
   RefreshCw,
   ScanSearch,
   X,
@@ -16,6 +17,7 @@ import { useViewerNavigation, type NavigationHold } from "./useViewerNavigation"
 import { useViewerPreloads } from "./useViewerPreloads";
 import { getViewerOriginalSource, invalidateViewerOriginal } from "./viewerOriginalCache";
 import type { VideoFrame } from "./videoFrame";
+import type { VideoPanel } from "./viewerHistory";
 import { ImageCardActions } from "./ImageCardActions";
 import { MEDIA_PREVIEW_PLAY_EVENT, MediaPreview } from "./MediaPreview";
 import { CARD_MENU_EVENT, useCardInteraction } from "./cardInteraction";
@@ -75,6 +77,7 @@ const TOUCH_SWIPE_MAX_DISTANCE_PX = 56;
 const TOUCH_SWIPE_DISTANCE_RATIO = 0.08;
 const TOUCH_SWIPE_FLICK_MIN_DISTANCE_PX = 20;
 const TOUCH_SWIPE_FLICK_VELOCITY = 0.32;
+const VIEWER_MEDIA_CONTROL = ".photo-card-controls, .viewer-cover-play";
 
 function ViewerImage({ cacheOriginal = false, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & { cacheOriginal?: boolean }) {
   const ref = useRef<HTMLImageElement>(null);
@@ -197,6 +200,11 @@ export type ImageViewerProps = {
   hasMore: boolean;
   loadingMore: boolean;
   onNavigate: (direction: -1 | 1, signal?: AbortSignal) => void;
+  videoPlayerOpen: boolean;
+  onPlayVideo: () => void;
+  onSelectEpisode: (image: GalleryImage) => void;
+  videoPanel: VideoPanel | null;
+  onVideoPanelChange: (name: VideoPanel, open: boolean, afterClose?: () => void) => void;
   onLoadMoreImages: () => Promise<GalleryImage[]>;
   onClose: () => void;
   slideshowRequest?: number;
@@ -207,6 +215,7 @@ export type ImageViewerProps = {
   selectionDisabled?: boolean;
   onOpenSimilarImage?: (image: GalleryImage, action?: ImageCardAction, pointerY?: number) => void;
   similarActive: boolean;
+  restoringSimilar: boolean;
   similarImages: GalleryImage[];
   similarTotal: number;
   similarHasMore: boolean;
@@ -227,7 +236,9 @@ export function ImageViewer(props: ImageViewerProps) {
   if (start.current.request !== request) start.current = { request, imageId: image?.id, firstSlide: true };
   if (start.current.imageId !== image?.id) start.current.firstSlide = false;
   return <SlideshowSession request={request}>
-    {image?.video ? <VideoViewer {...props} /> : <PhotoViewer {...props} firstSlide={start.current.firstSlide} />}
+    {image?.video && props.videoPlayerOpen
+      ? <VideoViewer {...props} />
+      : <PhotoViewer {...props} firstSlide={start.current.firstSlide} />}
   </SlideshowSession>;
 }
 
@@ -237,6 +248,7 @@ function PhotoViewer({
   hasMore,
   loadingMore,
   onNavigate,
+  onPlayVideo,
   onLoadMoreImages,
   onClose,
   slideshowRequest = 0,
@@ -248,6 +260,7 @@ function PhotoViewer({
   selectionDisabled,
   onOpenSimilarImage,
   similarActive,
+  restoringSimilar,
   similarImages,
   similarTotal,
   similarHasMore,
@@ -262,6 +275,7 @@ function PhotoViewer({
   const [cloudDimensions, setCloudDimensions] = useState<{ id: string; width: number; height: number } | null>(null);
   const image = sourceImage.cloud && cloudDimensions?.id === sourceImage.id
     ? { ...sourceImage, width: cloudDimensions.width, height: cloudDimensions.height } : sourceImage;
+  const videoCover = Boolean(image.video);
   const [slideshowPlaying, setSlideshowPlaying] = useState(false);
   const [slideshowRunning, setSlideshowRunning] = useState(false);
   const [motionState, setMotionState] = useState<{ id: string; state: PlayerState } | null>(null);
@@ -272,7 +286,7 @@ function PhotoViewer({
   const mediaDimensions = viewerMediaDimensions(image, viewport);
   const viewportRender = viewportRenderDimensions(image, viewport);
   const viewportBitmapCapable = supportsViewerViewportBitmaps();
-  const sourceStrategy = image.cloud ? "direct-original" : selectViewerSourceStrategy(
+  const sourceStrategy = videoCover || image.cloud ? "direct-original" : selectViewerSourceStrategy(
     image,
     viewportRender,
     viewportBitmapCapable,
@@ -327,6 +341,8 @@ function PhotoViewer({
   const [menuOpen, setMenuOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [scrollPage, setScrollPage] = useState<ViewerPage>("image");
+  // The parent must have its full scroll height before the return animation.
+  const showRecommendations = scrollPage !== "image" || restoringSimilar;
   const [detailsToolbarInRange, setDetailsToolbarInRange] = useState(false);
   const [detailsToolbarVisible, setDetailsToolbarVisible] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
@@ -342,7 +358,7 @@ function PhotoViewer({
     loaded: getViewerThumbnailStatus(image) === "ready",
     failed: false,
   });
-  const directOriginalReady = isDirectOriginalReady(image, sourceStrategy);
+  const directOriginalReady = !videoCover && isDirectOriginalReady(image, sourceStrategy);
   const [loadState, setLoadState] = useState<ViewerSourceState>(
     initialViewerSourceState(image.id, directOriginalReady),
   );
@@ -364,8 +380,8 @@ function PhotoViewer({
   const thumbnailFailed = thumbnailState.id === image.id && thumbnailState.failed;
   const fullSource = viewerOriginalUrl(image, currentLoadState.attempt);
   const currentMotionState = motionState?.id === image.id ? motionState.state : "loading";
-  const slideshowMotion = slideshowRequest > 0 && Boolean(image.motion);
-  const slideshowReady = slideshowMotion
+  const slideshowMotion = !videoCover && slideshowRequest > 0 && Boolean(image.motion);
+  const slideshowReady = videoCover ? thumbnailLoaded || thumbnailFailed : slideshowMotion
     ? currentMotionState === "playing" || currentMotionState === "ended" || currentMotionState === "failed"
     : currentLoadState.loaded || currentLoadState.failed;
   const openSlideshowImage = useSlideshowTransition({
@@ -1010,7 +1026,7 @@ function PhotoViewer({
   useEffect(() => {
     if (!similarActive) return;
     const thumbnails = similarThumbnailsRef.current;
-    if (scrollPage === "image" && canPreloadViewerNeighbors()) {
+    if (!showRecommendations && canPreloadViewerNeighbors()) {
       for (const item of similarImages.slice(0, 12)) {
         const url = viewerThumbnailUrl(item);
         if (thumbnails.has(url)) continue;
@@ -1020,10 +1036,10 @@ function PhotoViewer({
         img.src = url;
         thumbnails.set(url, img);
       }
-    } else if (scrollPage !== "image") {
+    } else if (showRecommendations) {
       for (const img of thumbnails.values()) img.setAttribute("fetchpriority", "high");
     }
-  }, [similarActive, similarImages, scrollPage]);
+  }, [similarActive, similarImages, showRecommendations]);
 
   const toggleFullscreen = async () => {
     try {
@@ -1118,7 +1134,7 @@ function PhotoViewer({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [image.id, onClose, viewport.width, viewport.height]);
 
-  useViewerPreloads(images, activeIndex, viewport, viewportBitmapCapable, currentLoadState.loaded,
+  useViewerPreloads(images, activeIndex, viewport, viewportBitmapCapable, videoCover ? thumbnailLoaded : currentLoadState.loaded,
     contactActive || dragging || transform.scale > MIN_SCALE || scrollPage !== "image");
 
   useEffect(() => {
@@ -1508,7 +1524,7 @@ function PhotoViewer({
     const target = document.elementFromPoint(point.x, point.y);
     if (!viewer || viewer.scrollTop > VIEWER_SCROLL_EPSILON || !target
       || !gestureSurfaceRef.current?.contains(target)
-      || target.closest(".viewer-nav, .photo-card-controls")) return;
+      || target.closest(".viewer-nav") || target.closest(VIEWER_MEDIA_CONTROL)) return;
 
     if (start.doubleTap) {
       guardTapDismissal(DOUBLE_TAP_DELAY_MS);
@@ -1732,7 +1748,7 @@ function PhotoViewer({
     // every movement twice.
     if (event.pointerType === "touch") return;
     if (event.button !== 0) return;
-    if (event.target instanceof Element && event.target.closest(".photo-card-controls")) return;
+    if (event.target instanceof Element && event.target.closest(VIEWER_MEDIA_CONTROL)) return;
     event.preventDefault();
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -1789,12 +1805,12 @@ function PhotoViewer({
     const surface = gestureSurfaceRef.current;
     if (!surface) return;
 
-    const menuContact = (event: Event) => event.target instanceof Element
-      && Boolean(event.target.closest(".photo-card-controls"));
+    const controlContact = (event: Event) => event.target instanceof Element
+      && Boolean(event.target.closest(VIEWER_MEDIA_CONTROL));
     const handleViewerContact = (event: PointerEvent) => {
       const viewer = dialogRef.current;
       if (!viewer || !(event.target instanceof Node) || !viewer.contains(event.target)) return;
-      const onSurface = surface.contains(event.target) && !menuContact(event);
+      const onSurface = surface.contains(event.target) && !controlContact(event);
       // Read the popover before its document listener handles the outside press.
       dismissingMenuRef.current = onSurface && Boolean(viewer.querySelector(".photo-card-menu:popover-open"));
       if (!onSurface || dismissingMenuRef.current || event.button !== 0) {
@@ -1812,7 +1828,7 @@ function PhotoViewer({
       y: touch.clientY,
     });
     const handleTouchStart = (event: TouchEvent) => {
-      if (menuContact(event)) return;
+      if (controlContact(event)) return;
       for (const touch of Array.from(event.changedTouches)) {
         gestureHandlersRef.current?.begin(touch.identifier, touchPoint(touch), "touch", touch.target);
       }
@@ -1821,7 +1837,7 @@ function PhotoViewer({
       }
     };
     const handleTouchMove = (event: TouchEvent) => {
-      if (menuContact(event)) return;
+      if (controlContact(event)) return;
       for (const touch of Array.from(event.changedTouches)) {
         gestureHandlersRef.current?.move(touch.identifier, touchPoint(touch));
       }
@@ -1831,14 +1847,14 @@ function PhotoViewer({
       }
     };
     const handleTouchEnd = (event: TouchEvent) => {
-      if (menuContact(event)) return;
+      if (controlContact(event)) return;
       if (event.cancelable && gestureModeRef.current !== "page") event.preventDefault();
       for (const touch of Array.from(event.changedTouches)) {
         gestureHandlersRef.current?.finish(touch.identifier, touchPoint(touch), "touch");
       }
     };
     const handleTouchCancel = (event: TouchEvent) => {
-      if (menuContact(event)) return;
+      if (controlContact(event)) return;
       gestureHandlersRef.current?.cancel();
     };
 
@@ -1956,7 +1972,8 @@ function PhotoViewer({
       className="image-viewer"
       role="dialog"
       aria-modal="true"
-      aria-label={`图片查看器：${image.name}`}
+      aria-label={`${videoCover ? "视频封面" : "图片查看器"}：${image.name}`}
+      data-media-type={videoCover ? "video-cover" : undefined}
       data-image-id={image.id}
       data-image-name={image.name}
       data-full-loaded={currentLoadState.loaded}
@@ -2021,7 +2038,8 @@ function PhotoViewer({
           <div className="viewer-media-center">
             <div key={image.id} ref={mediaRef} className="viewer-media" style={mediaStyle}
               data-slideshow-motion={slideshowMotion && !firstSlide && currentMotionState !== "failed"}
-              data-image-id={image.id} data-image-name={image.name} tabIndex={0} aria-label={`图片：${image.name}`} aria-haspopup="menu">
+              data-image-id={image.id} data-image-name={image.name} tabIndex={0}
+              aria-label={`${videoCover ? "视频封面" : "图片"}：${image.name}`} aria-haspopup="menu">
               <ViewerImage
                 key={`thumbnail-${image.id}`}
                 className="viewer-thumbnail"
@@ -2045,7 +2063,11 @@ function PhotoViewer({
                   failed: true,
                 })}
               />
-              {useCanvasRenderer ? (
+              {videoCover ? (
+                <button type="button" className="viewer-cover-play" aria-label="播放视频" onClick={onPlayVideo}>
+                  <Play size={28} fill="currentColor" strokeWidth={0} aria-hidden="true" />
+                </button>
+              ) : useCanvasRenderer ? (
                 <canvas
                   ref={canvasRef}
                   key={fullSource}
@@ -2107,7 +2129,7 @@ function PhotoViewer({
                   })}
                 />
               )}
-              {image.motion && <MediaPreview image={image} autoPlay playbackRequest={slideshowRequest}
+              {!videoCover && image.motion && <MediaPreview image={image} autoPlay playbackRequest={slideshowRequest}
                 paused={slideshowRequest > 0 && !slideshowRunning}
                 onStateChange={state => setMotionState({ id: image.id, state })} />}
               <ImageCardActions image={image} selected={selectedIds?.has(image.id)} selectionDisabled={selectionDisabled} onSelect={onSelectImage ? () => onSelectImage(image) : undefined}
@@ -2133,7 +2155,7 @@ function PhotoViewer({
         blocked={contactActive || dragging || menuOpen || scrollPage !== "image" || transform.scale > MIN_SCALE}
         onOpen={openSlideshowImage} />}
 
-      {currentLoadState.failed && (!slideshowMotion || currentMotionState === "failed") && (
+      {!videoCover && currentLoadState.failed && (!slideshowMotion || currentMotionState === "failed") && (
         <button type="button" className="viewer-load-error" onClick={retryOriginal}>
           <RefreshCw size={15} />
           <span>原图加载失败，点击重试</span>
@@ -2168,7 +2190,7 @@ function PhotoViewer({
                 aria-labelledby={similarActive ? "viewer-similar-title" : undefined}
                 data-similar-active={similarActive}
               >
-                {similarActive && scrollPage !== "image" && (
+                {similarActive && showRecommendations && (
                   <>
                     <div className="viewer-similar-heading">
                       <div>

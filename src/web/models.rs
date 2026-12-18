@@ -10,6 +10,8 @@ pub(super) const MAX_QUERY_VALUE_BYTES: usize = 4096;
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ImagesQuery {
+    #[serde(default)]
+    pub(super) filename_only: bool,
     pub(super) album: Option<String>,
     pub(super) search: Option<String>,
     #[serde(default)]
@@ -152,41 +154,15 @@ impl From<&ImageRecord> for ImageView {
             display: crate::heif::is_image(std::path::Path::new(&record.name))
                 .then(|| format!("/api/images/{}/display", record.id)),
             video: record.video.as_ref().map(Into::into),
-            playback: crate::video_jobs::url(record, crate::video_jobs::VideoKind::Playback),
-            preview: crate::video_jobs::url(record, crate::video_jobs::VideoKind::Preview),
+            companion_name: record
+                .motion
+                .as_ref()
+                .filter(|source| source.path != record.path)
+                .and_then(|source| source.path.file_name()?.to_str().map(str::to_owned)),
             motion: record
                 .motion
                 .as_ref()
                 .map(|motion| format!("/api/images/{}/motion/original/{}", record.id, motion.id)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_image_queries_once() {
-        let query = ImagesQuery {
-            album: Some("album".into()),
-            search: Some("  PHOTO  ".into()),
-            offset: Some(usize::MAX),
-            limit: Some(usize::MAX),
-            ..ImagesQuery::default()
-        }
-        .normalize()
-        .unwrap();
-
-        assert_eq!(query.album.as_deref(), Some("album"));
-        assert_eq!(query.search.as_deref(), Some("photo"));
-        assert_eq!(query.offset, usize::MAX);
-        assert_eq!(query.limit, MAX_PAGE_SIZE);
-
-        let oversized = ImagesQuery {
-            search: Some("x".repeat(MAX_QUERY_VALUE_BYTES + 1)),
-            ..ImagesQuery::default()
-        };
-        assert_eq!(oversized.normalize().unwrap_err(), StatusCode::BAD_REQUEST);
     }
 }

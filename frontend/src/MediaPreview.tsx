@@ -2,7 +2,6 @@ import { memo } from "react";
 import { useLayoutEffect, useRef } from "react";
 import { CARD_MENU_EVENT, CARD_TOUCH_EVENT, clearCardFeedback, markCardPreviewPlayed } from "./cardInteraction";
 import { MediaPlayer, type PlayerCallbacks, type PlayerState, type VideoPlayer } from "./mediaPlayer";
-import { NativeMediaPlayer } from "./nativeMediaPlayer";
 import { acquireLivePhoto } from "./livePhotoCache";
 import { canPreloadLivePhotos, preloadLivePhoto } from "./livePhotoPreload";
 import type { GalleryImage } from "./types";
@@ -47,9 +46,7 @@ export const MediaPreview = memo(function MediaPreview({ image, autoPlay = false
 }) {
   const isVideo = Boolean(image.video);
   const animated = isAnimatedImage(image);
-  // Live Photos own their original playback; only ordinary videos use prepared previews.
-  const preview = isVideo ? image.preview : undefined;
-  const source = preview ?? (isVideo || animated ? viewerOriginalUrl(image) : image.motion);
+  const source = isVideo || animated ? viewerOriginalUrl(image) : image.motion;
   const layerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const controlRef = useRef<{ pause: (paused: boolean) => void; restart: () => void } | null>(null);
@@ -162,7 +159,7 @@ export const MediaPreview = memo(function MediaPreview({ image, autoPlay = false
             if (!current() || !active) return;
             if (state === "ended") { completed = true; stop(); }
             else if (!suspended) {
-              layer.dataset.loading = String(state === "loading" || state === "preparing");
+              layer.dataset.loading = String(state === "loading");
               if (state !== "playing" || framed) notify(state);
             }
           },
@@ -185,8 +182,7 @@ export const MediaPreview = memo(function MediaPreview({ image, autoPlay = false
         };
         player = animated ? animatedPreview(viewport, source, callbacks)
           : !isVideo ? acquireLivePhoto(viewport, source, callbacks, autoPlay)
-          : preview ? new NativeMediaPlayer(viewport, source, image.name, true, callbacks, true)
-          : new MediaPlayer(viewport, source, image.name, true, callbacks, true);
+          : new MediaPlayer(viewport, source, image.name, true, callbacks, true, { quickStart: true });
         if (autoPlay && playbackRequest && player.warm) player.prepareReplay?.();
       }
       // Attach the player before releasing the preload's ownership, so an
@@ -275,7 +271,7 @@ export const MediaPreview = memo(function MediaPreview({ image, autoPlay = false
     }
     card.addEventListener(CARD_MENU_EVENT, () => { if (autoPlay) suspend(); else dispose(); }, options);
     return () => { controlRef.current = null; listeners.abort(); viewerVisibility?.disconnect(); preloadVisibility?.disconnect(); stopPreload(); dispose(false); };
-  }, [image.id, preview, source, image.name, autoPlay, isVideo, animated]);
+  }, [image.id, source, image.name, autoPlay, isVideo, animated]);
 
   useLayoutEffect(() => { controlRef.current?.pause(paused); }, [paused]);
   useLayoutEffect(() => {

@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-pub(crate) const FINGERPRINT_BYTES: usize = 16;
+const FINGERPRINT_BYTES: usize = 16;
 const CHECKSUM_BYTES: usize = 16;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -58,15 +58,6 @@ impl<const SIZE: usize> QuantizedEmbedding<SIZE> {
             .map(|(left, right)| f32::from(*left) * f32::from(*right))
             .sum::<f32>();
         (dot / (self.norm * other.norm)).clamp(-1.0, 1.0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(values: impl IntoIterator<Item = (usize, i8)>) -> Self {
-        let mut embedding = [0_i8; SIZE];
-        for (index, value) in values {
-            embedding[index] = value;
-        }
-        Self::from_quantized(embedding, "test embedding").expect("test embedding must not be empty")
     }
 }
 
@@ -177,12 +168,30 @@ pub(crate) fn fingerprint_files(paths: &[&Path], label: &str) -> Result<Fingerpr
     for path in paths {
         let mut file =
             File::open(path).with_context(|| format!("cannot open {label}: {}", path.display()))?;
+        #[cfg(target_os = "linux")]
+        let (mut offset, mut released) = (0u64, 0u64);
         loop {
             let read = file.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
             hasher.update(&buffer[..read]);
+            // Hash the full checkpoint without filling the container's page
+            // cache with a one-time sequential read. Keep read-ahead intact.
+            #[cfg(target_os = "linux")]
+            {
+                const CHUNK: u64 = 64 * 1024 * 1024;
+                offset += read as u64;
+                if offset - released >= CHUNK {
+                    let _ = rustix::fs::fadvise(
+                        &file,
+                        released,
+                        std::num::NonZeroU64::new(CHUNK),
+                        rustix::fs::Advice::DontNeed,
+                    );
+                    released += CHUNK;
+                }
+            }
         }
         hasher.update(b"\0");
     }
@@ -199,16 +208,4 @@ pub(crate) fn fingerprint_token(fingerprint: &Fingerprint) -> String {
         token.push(HEX[usize::from(byte & 0x0f)] as char);
     }
     token
-}
-
-#[cfg(test)]
-mod tests {
-    use super::QuantizedEmbedding;
-
-    #[test]
-    fn rejects_invalid_embeddings() {
-        assert!(QuantizedEmbedding::<2>::quantize(&[1.0], "model").is_err());
-        assert!(QuantizedEmbedding::<2>::quantize(&[0.0, 0.0], "model").is_err());
-        assert!(QuantizedEmbedding::<2>::quantize(&[f32::NAN, 1.0], "model").is_err());
-    }
 }

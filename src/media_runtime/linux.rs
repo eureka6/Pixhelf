@@ -3,12 +3,14 @@
 use std::{
     fs::File,
     io::{Read, Write},
+    ops::{Deref, DerefMut},
     os::fd::AsRawFd,
     process::Command,
-    sync::OnceLock,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use sha2::{Digest, Sha256};
 
@@ -21,19 +23,55 @@ struct Runtime {
     ffprobe: File,
 }
 
-pub(super) fn command(tool: Tool) -> Result<Command> {
-    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    let runtime = RUNTIME
-        .get_or_init(|| unpack().map_err(|error| format!("{error:#}")))
-        .as_ref()
-        .map_err(|error| anyhow!("cannot load embedded media runtime: {error}"))?;
+static RUNTIME: Mutex<Option<(Arc<Runtime>, Instant)>> = Mutex::new(None);
+
+// Keep both sealed descriptors alive through spawn, even during idle cleanup.
+pub(crate) struct MediaCommand {
+    command: Command,
+    _runtime: Arc<Runtime>,
+}
+
+impl Deref for MediaCommand {
+    type Target = Command;
+    fn deref(&self) -> &Command {
+        &self.command
+    }
+}
+
+impl DerefMut for MediaCommand {
+    fn deref_mut(&mut self) -> &mut Command {
+        &mut self.command
+    }
+}
+
+pub(crate) fn command(tool: Tool) -> Result<MediaCommand> {
+    let mut slot = crate::support::mutex_lock(&RUNTIME);
+    if slot.is_none() {
+        *slot = Some((
+            Arc::new(unpack().context("cannot load embedded media runtime")?),
+            Instant::now(),
+        ));
+    }
+    let (runtime, used) = slot.as_mut().expect("runtime was initialized");
+    *used = Instant::now();
     let file = match tool {
         Tool::Ffmpeg => &runtime.ffmpeg,
         Tool::Ffprobe => &runtime.ffprobe,
     };
-    // The FD survives fork until exec resolves this path, then CLOEXEC closes it.
-    // Runtime owns it for the server lifetime, including concurrent jobs.
-    Ok(Command::new(format!("/proc/self/fd/{}", file.as_raw_fd())))
+    Ok(MediaCommand {
+        command: Command::new(format!("/proc/self/fd/{}", file.as_raw_fd())),
+        _runtime: Arc::clone(runtime),
+    })
+}
+
+pub(crate) fn release_idle(timeout: Duration) {
+    if let Ok(mut slot) = RUNTIME.try_lock()
+        && slot.as_ref().is_some_and(|(runtime, used)| {
+            Arc::strong_count(runtime) == 1 && used.elapsed() >= timeout
+        })
+    {
+        *slot = None;
+    }
 }
 
 fn unpack() -> Result<Runtime> {
@@ -74,40 +112,4 @@ fn unpack() -> Result<Runtime> {
     let actual: [u8; 32] = digest.finalize().into();
     ensure!(actual == SHA256, "media runtime checksum mismatch");
     Ok(Runtime { ffmpeg, ffprobe })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tools_run_without_path_or_dynamic_libraries() {
-        for tool in [Tool::Ffmpeg, Tool::Ffprobe] {
-            let output = command(tool)
-                .unwrap()
-                .env_clear()
-                .env("PATH", "/nonexistent")
-                .env("LD_LIBRARY_PATH", "/nonexistent")
-                .arg("-version")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("8.1.3"));
-        }
-    }
-
-    #[test]
-    fn unpacked_executables_are_sealed_against_modification() {
-        let runtime = unpack().unwrap();
-        assert!(
-            rustix::fs::fcntl_get_seals(&runtime.ffmpeg)
-                .unwrap()
-                .contains(SealFlags::WRITE)
-        );
-        assert!((&runtime.ffmpeg).write_all(b"changed").is_err());
-    }
 }

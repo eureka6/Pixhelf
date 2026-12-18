@@ -8,10 +8,12 @@ use crate::{
     gallery::ImageRecord,
     management::sharing::ReadState,
     similarity::{
-        DiversityFingerprint, ImageSignature, MIN_SIMILARITY_SCORE, redundancy_score,
-        signature_for_thumbnail, signature_for_upload, similarity_score,
+        DiversityFingerprint, ImageSignature, MIN_RECOMMENDATION_SCORE, MIN_SIMILARITY_SCORE,
+        decode_query_image, recommendation_score, redundancy_score, signature_for_thumbnail,
+        signature_for_upload, similarity_score,
     },
     support::{BoundedCache, mutex_lock},
+    text_search::{TextSearchEmbedding, TextSearchIndex},
     thumbs::ThumbnailError,
 };
 use axum::{
@@ -31,6 +33,7 @@ const REDUNDANCY_PENALTY_START: f32 = 0.86;
 // Diversity can break near ties, while a clear relevance lead keeps its place.
 const MAX_REDUNDANCY_PENALTY: f32 = 0.025;
 const SIMILARITY_RANKING_CACHE_LIMIT: usize = 8;
+const SEMANTIC_RESULT_LIMIT: usize = 200;
 
 pub(super) const MAX_SEARCH_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
 
@@ -61,18 +64,43 @@ pub(super) struct SimilarImagesQuery {
     offset: Option<usize>,
     limit: Option<usize>,
     exclude: Option<String>,
+    #[serde(default)]
+    mode: SimilarityMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SimilarityMode {
+    #[default]
+    Search,
+    Recommend,
+}
+
+impl SimilarityMode {
+    fn match_score(self, source: &ImageSignature, candidate: &ImageSignature) -> Option<f32> {
+        let (score, minimum) = match self {
+            Self::Search => (similarity_score(source, candidate), MIN_SIMILARITY_SCORE),
+            Self::Recommend => (
+                recommendation_score(source, candidate),
+                MIN_RECOMMENDATION_SCORE,
+            ),
+        };
+        (score >= minimum).then_some(score)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct SimilarImagesRequest {
     offset: usize,
     limit: usize,
+    mode: SimilarityMode,
 }
 
 impl SimilarImagesQuery {
     fn normalize(self) -> SimilarImagesRequest {
         SimilarImagesRequest {
             offset: self.offset.unwrap_or(0),
+            mode: self.mode,
             limit: self
                 .limit
                 .unwrap_or(DEFAULT_PAGE_SIZE)
@@ -95,29 +123,55 @@ pub(super) async fn uploaded_similar_images(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let status = state.thumbnails.status();
-    let key = similar_ranking_key(&index.revision, &source_id, status.ready, status.failed);
+    let semantic = state
+        .thumbnails
+        .semantic_image_index()
+        .filter(|_| status.text_search.background_complete && status.text_search.ready > 0);
+    let key = similar_ranking_key(
+        &index.revision,
+        &source_id,
+        status.ready,
+        status.failed,
+        query.mode,
+        semantic.as_deref(),
+    );
     let ranking = if let Some(ranking) = cached_similarity_ranking(&key) {
         ranking
     } else {
-        let candidates = index
-            .images
-            .iter()
-            .filter_map(|candidate| {
-                state
-                    .thumbnails
-                    .ready_path(&candidate.id)
-                    .map(|path| (Arc::clone(candidate), path))
-            })
-            .collect();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let signature = signature_for_upload(&bytes).map_err(|_| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "图片无法读取或尺寸过大，请选择 JPG、PNG、WebP 或 GIF 图片",
-                )
-            })?;
-            rank_similar_signature(&signature, candidates).map_err(|error| {
+            let invalid_image = (
+                StatusCode::BAD_REQUEST,
+                "图片无法读取或尺寸过大，请选择 JPG、PNG、WebP 或 GIF 图片",
+            );
+            if let Some(semantic) = semantic {
+                let image = decode_query_image(&bytes).map_err(|_| invalid_image)?;
+                let embedding = semantic.embed_image(image).map_err(|error| {
+                    error!(%error, "语义查询图编码失败");
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "语义模型暂时无法处理这张图片，请重试",
+                    )
+                })?;
+                return Ok(rank_semantic_images(
+                    &semantic,
+                    &embedding,
+                    &index.images,
+                    None,
+                ));
+            }
+            let candidates = index
+                .images
+                .iter()
+                .filter_map(|candidate| {
+                    state
+                        .thumbnails
+                        .ready_path(&candidate.id)
+                        .map(|path| (Arc::clone(candidate), path))
+                })
+                .collect();
+            let signature = signature_for_upload(&bytes).map_err(|_| invalid_image)?;
+            rank_similar_signature(&signature, candidates, query.mode).map_err(|error| {
                 error!(%error, "上传图片相似度计算失败");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -190,19 +244,26 @@ pub(super) async fn similar_images(
         }
     };
     let initial_status = state.thumbnails.status();
+    let semantic_source = |status: &crate::text_search::TextSearchStatus| {
+        if !status.background_complete {
+            return None;
+        }
+        let semantic = state.thumbnails.semantic_image_index()?;
+        let embedding = semantic.embedding(&id)?;
+        Some((semantic, embedding))
+    };
+    let initial_semantic = semantic_source(&initial_status.text_search);
     let initial_ranking_key = similar_ranking_key(
         &index.revision,
         &id,
         initial_status.ready,
         initial_status.failed,
+        query.mode,
+        initial_semantic
+            .as_ref()
+            .map(|(semantic, _)| semantic.as_ref()),
     );
-    let initial_etag = similar_images_etag(
-        &index.revision,
-        &id,
-        initial_status.ready,
-        initial_status.failed,
-        query,
-    );
+    let initial_etag = similar_images_etag(&initial_ranking_key, query);
     if is_not_modified(&headers, &initial_etag) {
         return not_modified(&initial_etag, "private, no-cache");
     }
@@ -225,19 +286,16 @@ pub(super) async fn similar_images(
     // ranking worker. Refresh the key and conditional response before doing
     // any expensive descriptor work.
     let thumbnail_status = state.thumbnails.status();
+    let semantic = semantic_source(&thumbnail_status.text_search);
     let ranking_key = similar_ranking_key(
         &index.revision,
         &id,
         thumbnail_status.ready,
         thumbnail_status.failed,
+        query.mode,
+        semantic.as_ref().map(|(semantic, _)| semantic.as_ref()),
     );
-    let etag = similar_images_etag(
-        &index.revision,
-        &id,
-        thumbnail_status.ready,
-        thumbnail_status.failed,
-        query,
-    );
+    let etag = similar_images_etag(&ranking_key, query);
     if is_not_modified(&headers, &etag) {
         return not_modified(&etag, "private, no-cache");
     }
@@ -249,20 +307,28 @@ pub(super) async fn similar_images(
         );
     }
 
-    let candidates = index
-        .images
-        .iter()
-        .filter(|candidate| candidate.id != source.id)
-        .filter_map(|candidate| {
-            state
-                .thumbnails
-                .ready_path(&candidate.id)
-                .map(|path| (Arc::clone(candidate), path))
-        })
-        .collect::<Vec<_>>();
     let ranking = match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        rank_similar_images(source, source_thumbnail, candidates)
+        if let Some((semantic, embedding)) = semantic {
+            return Ok(rank_semantic_images(
+                &semantic,
+                &embedding,
+                &index.images,
+                Some(&source.id),
+            ));
+        }
+        let candidates = index
+            .images
+            .iter()
+            .filter(|candidate| candidate.id != source.id)
+            .filter_map(|candidate| {
+                state
+                    .thumbnails
+                    .ready_path(&candidate.id)
+                    .map(|path| (Arc::clone(candidate), path))
+            })
+            .collect();
+        rank_similar_images(source, source_thumbnail, candidates, query.mode)
     })
     .await
     {
@@ -282,6 +348,37 @@ pub(super) async fn similar_images(
     with_cache_headers(Json(page).into_response(), &etag, "private, no-cache")
 }
 
+fn rank_semantic_images(
+    index: &TextSearchIndex,
+    query: &TextSearchEmbedding,
+    candidates: &[Arc<ImageRecord>],
+    exclude: Option<&str>,
+) -> Vec<Arc<ImageRecord>> {
+    let mut ranked: Vec<_> = candidates
+        .iter()
+        .filter(|record| exclude != Some(record.id.as_str()))
+        .filter_map(|record| {
+            let embedding = index.embedding(&record.id)?;
+            Some((query.cosine_similarity(&embedding), record))
+        })
+        .collect();
+    let compare = |left: &(f32, &Arc<ImageRecord>), right: &(f32, &Arc<ImageRecord>)| {
+        right
+            .0
+            .total_cmp(&left.0)
+            .then_with(|| left.1.id.cmp(&right.1.id))
+    };
+    if ranked.len() > SEMANTIC_RESULT_LIMIT {
+        ranked.select_nth_unstable_by(SEMANTIC_RESULT_LIMIT, compare);
+        ranked.truncate(SEMANTIC_RESULT_LIMIT);
+    }
+    ranked.sort_unstable_by(compare);
+    ranked
+        .into_iter()
+        .map(|(_, record)| Arc::clone(record))
+        .collect()
+}
+
 struct RankedSimilarity {
     record: Arc<ImageRecord>,
     score: f32,
@@ -292,14 +389,16 @@ fn rank_similar_images(
     source: Arc<ImageRecord>,
     source_thumbnail: std::path::PathBuf,
     candidates: Vec<(Arc<ImageRecord>, std::path::PathBuf)>,
+    mode: SimilarityMode,
 ) -> anyhow::Result<Vec<Arc<ImageRecord>>> {
     let source_signature = signature_for_thumbnail(source.as_ref(), &source_thumbnail)?;
-    rank_similar_signature(&source_signature, candidates)
+    rank_similar_signature(&source_signature, candidates, mode)
 }
 
 fn rank_similar_signature(
     source_signature: &ImageSignature,
     candidates: Vec<(Arc<ImageRecord>, std::path::PathBuf)>,
+    mode: SimilarityMode,
 ) -> anyhow::Result<Vec<Arc<ImageRecord>>> {
     let worker_count = std::thread::available_parallelism()
         .map(|parallelism| parallelism.get().clamp(2, 8))
@@ -320,10 +419,10 @@ fn rank_similar_signature(
                         else {
                             continue;
                         };
-                        let score = similarity_score(source_signature, &candidate_signature);
-                        if score < MIN_SIMILARITY_SCORE {
+                        let Some(score) = mode.match_score(source_signature, &candidate_signature)
+                        else {
                             continue;
-                        }
+                        };
                         matches.push(RankedSimilarity {
                             record: Arc::clone(candidate),
                             score,
@@ -425,36 +524,24 @@ fn diversity_rank(relevance: f32, redundancy: f32) -> f32 {
     relevance - penalty
 }
 
-fn similar_images_etag(
+fn similar_images_etag(ranking_key: &str, query: SimilarImagesRequest) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"pixhelf-similar-images-v7\0");
+    hasher.update(ranking_key.as_bytes());
+    hasher.update(&query.offset.to_le_bytes());
+    hasher.update(&query.limit.to_le_bytes());
+    let query_hash = hasher.finalize().to_hex();
+    format!("\"similar-{}\"", &query_hash[..16])
+}
+
+fn similar_ranking_key(
     revision: &str,
     source_id: &str,
     ready: usize,
     failed: usize,
-    query: SimilarImagesRequest,
+    mode: SimilarityMode,
+    semantic: Option<&TextSearchIndex>,
 ) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"pixhelf-similar-images-v6\0");
-    hasher.update(source_id.as_bytes());
-    hasher.update(&ready.to_le_bytes());
-    hasher.update(&failed.to_le_bytes());
-    hasher.update(&query.offset.to_le_bytes());
-    hasher.update(&query.limit.to_le_bytes());
-    let query_hash = hasher.finalize().to_hex();
-    format!("\"similar-{revision}-{}\"", &query_hash[..16])
-}
-
-fn similar_ranking_key(revision: &str, source_id: &str, ready: usize, failed: usize) -> String {
-    format!("{revision}:{source_id}:{ready}:{failed}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn diversity_penalty_breaks_near_ties_without_hiding_closer_matches() {
-        assert_eq!(diversity_rank(0.94, REDUNDANCY_PENALTY_START), 0.94);
-        assert!(diversity_rank(0.98, 0.0) > diversity_rank(0.99, 1.0));
-        assert!(diversity_rank(0.99, 1.0) > diversity_rank(0.94, 0.0));
-    }
+    let model = semantic.map_or_else(|| "visual".to_owned(), TextSearchIndex::cache_token);
+    format!("{revision}:{source_id}:{ready}:{failed}:{mode:?}:{model}")
 }

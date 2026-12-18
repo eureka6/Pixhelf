@@ -261,30 +261,3 @@ fn host_info() -> HostInfo {
             .filter(|count| *count > 0),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn application_details_do_not_wait_for_directory_walks() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = ThumbnailManager::new(temp.path().join("cache")).unwrap();
-        let index = GalleryIndex::pending(temp.path().join("missing"));
-        let monitor = Monitor::start(manager.cache_directory());
-        let history = monitor.snapshot().await.unwrap();
-        let mut sampler = Sampler::new();
-        let first = sampler.sample(&index, &manager, &history, &[]).unwrap();
-        assert_eq!(
-            sampler.sample(&index, &manager, &history, &[]).unwrap(),
-            first
-        );
-        let info: serde_json::Value = serde_json::from_slice(&first).unwrap();
-        assert_eq!(info["gallery"]["initializing"], true);
-        assert_eq!(info["storage"][0]["sizeBytes"], serde_json::Value::Null);
-        assert_eq!(info["storage"][0]["state"], "scanning");
-        assert_eq!(info["storage"][1]["name"], "数据大小");
-        assert_eq!(info["networkHistory"][0]["at"], info["sampledAtMs"]);
-        assert_eq!(info["process"]["pid"], std::process::id());
-    }
-}

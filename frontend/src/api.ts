@@ -26,7 +26,7 @@ export function takeInitialBootstrap(): BootstrapData | null {
 
   try {
     const source = element.textContent?.trim();
-    if (!source || source.startsWith("__PIXHELF_")) return null;
+    if (!source) return null;
     const payload: unknown = JSON.parse(source);
     return isBootstrapData(payload) ? payload : null;
   } catch {
@@ -57,6 +57,7 @@ export function getGalleryTimeline(filters: ImageFilters, signal?: AbortSignal, 
 export function getImages(
   options: {
     collection?: "library" | "favorites";
+    filenameOnly?: boolean;
     album?: string;
     search: string;
     sort: SortMode;
@@ -75,6 +76,7 @@ export function getImages(
   });
   if (options.album) params.set("album", options.album);
   if (options.search) params.set("search", options.search);
+  if (options.filenameOnly) params.set("filenameOnly", "true");
   if (options.seed) params.set("seed", options.seed);
   if (options.kind && options.kind !== "all") params.set("kind", options.kind);
   if (options.orientation && options.orientation !== "all") params.set("orientation", options.orientation);
@@ -88,13 +90,14 @@ export function getImages(
 
 export function getSimilarImages(
   imageId: string,
-  options: { offset: number; limit: number },
+  options: { offset: number; limit: number; mode?: "search" | "recommend" },
   signal?: AbortSignal,
 ): Promise<ImagesPage> {
   const params = new URLSearchParams({
     offset: String(options.offset),
     limit: String(options.limit),
   });
+  if (options.mode) params.set("mode", options.mode);
   return requestJson(
     `/api/images/${encodeURIComponent(imageId)}/similar?${params}`,
     isImagesPage,

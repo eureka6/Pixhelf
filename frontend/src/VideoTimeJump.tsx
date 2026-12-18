@@ -10,6 +10,7 @@ type VideoTimeJumpProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSeek: (seconds: number) => void;
+  panelNavigation: string;
 };
 
 function parseTime(value: string): number | null {
@@ -22,7 +23,7 @@ function parseTime(value: string): number | null {
   return Number.isFinite(seconds) ? seconds : null;
 }
 
-export function VideoTimeJump({ position, duration, disabled, open, onOpenChange, onSeek }: VideoTimeJumpProps) {
+export function VideoTimeJump({ position, duration, disabled, open, onOpenChange, onSeek, panelNavigation }: VideoTimeJumpProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
@@ -41,6 +42,7 @@ export function VideoTimeJump({ position, duration, disabled, open, onOpenChange
   };
 
   return <ToolbarPopover id="video-time-jump" open={open} onOpenChange={onOpenChange} disabled={disabled}
+    outsidePointerDownIgnore={panelNavigation}
     openLabel="跳转到指定时间" closeLabel="收起时间跳转" panelLabel="时间跳转"
     rootClassName="video-time-menu" triggerClassName="video-time-toggle" panelClassName="video-time-panel"
     icon={<span className="video-viewer-time" data-long-duration={duration >= 3600}>

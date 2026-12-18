@@ -17,10 +17,11 @@ type SearchState = { page: SimilarImagePageState; loading: boolean; loadingMore:
 type SearchRequest = { source: GalleryImage | null; controller: AbortController; pending: Promise<GalleryImage[]> | null };
 const EMPTY_STATE: SearchState = { page: EMPTY_SIMILAR_IMAGE_PAGE, loading: false, loadingMore: false, error: null };
 
-export function useViewerSimilarSearch(backgroundComplete: boolean) {
+export function useViewerSimilarSearch(backgroundComplete: boolean, revision?: string) {
   const [{ page: similarPage, loading: similarLoading, loadingMore: similarLoadingMore, error: similarError }, setState] = useState(EMPTY_STATE);
   const requestRef = useRef<SearchRequest | null>(null);
   const firstPagesRef = useRef(new Map<string, SimilarImagePageState>());
+  const revisionRef = useRef(revision);
   const backgroundCompletionRef = useRef(backgroundComplete);
   useEffect(() => () => requestRef.current?.controller.abort(), []);
 
@@ -44,18 +45,19 @@ export function useViewerSimilarSearch(backgroundComplete: boolean) {
     if (request.pending) return request.pending;
     const { signal } = request.controller;
     setState(current => ({ page: initial ? page : current.page, loading: initial, loadingMore: !initial, error: null }));
-    const options = { offset, limit: 30, exclude: source.id };
-    request.pending = (frame ? searchByUploadedImage(frame.file, options, signal) : getSimilarImages(source.id, options, signal))
+    const options = { offset, limit: 30, exclude: source.id, mode: page.mode };
+    request.pending = (frame ? searchByUploadedImage(frame.file, options, signal)
+      : getSimilarImages(source.id, options, signal))
       .then(result => {
         if (signal.aborted) return [];
         if (initial && !frame) {
           const cache = firstPagesRef.current;
           cache.delete(source.id);
-          cache.set(source.id, { source, images: result.items, total: result.total, nextOffset: result.nextOffset });
+          cache.set(source.id, { ...page, images: result.items, total: result.total, nextOffset: result.nextOffset });
           if (cache.size > 12) cache.delete(cache.keys().next().value!);
         }
         setState(current => ({ ...EMPTY_STATE, page: {
-          source, frame, images: initial ? result.items : appendUniqueImages(current.page.images, result.items),
+          ...page, images: initial ? result.items : appendUniqueImages(current.page.images, result.items),
           total: result.total, nextOffset: result.nextOffset,
         } }));
         return result.items;
@@ -84,7 +86,7 @@ export function useViewerSimilarSearch(backgroundComplete: boolean) {
     }
     if (force) cache.delete(source.id);
 
-    void loadPage({ source, frame, images: [], total: 0, nextOffset: null }, 0, true);
+    void loadPage({ source, frame, mode: frame ? undefined : "recommend", images: [], total: 0, nextOffset: null }, 0, true);
   }, [similarError, similarLoading, similarPage.source?.id, similarPage.frame, loadPage, restoreSimilarSearch]);
 
   const searchVideoFrame = useCallback((source: GalleryImage, frame: VideoFrame) => {
@@ -92,13 +94,16 @@ export function useViewerSimilarSearch(backgroundComplete: boolean) {
   }, [searchSimilar]);
 
   useEffect(() => {
-    const justCompleted = backgroundComplete && !backgroundCompletionRef.current;
+    const changed = (backgroundComplete && !backgroundCompletionRef.current) || revisionRef.current !== revision;
+    revisionRef.current = revision;
     backgroundCompletionRef.current = backgroundComplete;
-    if (justCompleted) firstPagesRef.current.clear();
-    if (justCompleted && similarPage.source) {
-      searchSimilar(similarPage.source, true);
-    }
-  }, [searchSimilar, similarPage.source, backgroundComplete]);
+    if (!changed) return;
+    firstPagesRef.current.clear();
+    // Keep a populated recommendation list stable for this viewing session.
+    // Replacing it with a skeleton clamps scrollTop and discards later pages.
+    // Empty or pending results can benefit from the new index immediately.
+    if (similarPage.source && !similarPage.images.length) searchSimilar(similarPage.source, true);
+  }, [searchSimilar, similarPage.source, similarPage.images.length, backgroundComplete, revision]);
 
   const loadMoreSimilar = useCallback((): Promise<GalleryImage[]> => {
     const offset = similarPage.nextOffset;

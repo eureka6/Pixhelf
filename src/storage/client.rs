@@ -16,6 +16,8 @@ pub(super) struct CachedToken {
 }
 
 pub(super) struct OpenListFile {
+    pub size: Option<u64>,
+    pub modified: String,
     pub name: String,
     pub original: String,
     pub thumbnail: String,
@@ -216,6 +218,8 @@ impl Storage {
             .and_then(Value::as_str)
             .ok_or_else(|| StorageError::upstream("OpenList 文件信息无效"))?;
         Ok(OpenListFile {
+            size: data.get("size").and_then(Value::as_u64),
+            modified: text(&data, "modified").to_owned(),
             name: name.into(),
             original: text(&data, "raw_url").into(),
             thumbnail: text(&data, "thumb").into(),

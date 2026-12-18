@@ -39,11 +39,10 @@ export function ViewerSlideshow(props: SlideshowProps) {
   const latest = useRef(props);
   latest.current = props;
   const imageId = images[activeIndex]?.id;
-  const video = Boolean(images[activeIndex]?.video);
   const motion = Boolean(images[activeIndex]?.motion);
   const mediaReady = !motion || mediaState === "playing" || mediaState === "ended" || mediaState === "failed";
   const running = !paused && !blocked && available;
-  const playing = running && ready && (video ? mediaState === "playing" || mediaState === "ended" : mediaReady);
+  const playing = running && ready && mediaReady;
   const currentMotion = images[activeIndex]?.motion;
   const nextMotion = (images[activeIndex + 1] ?? (props.hasMore ? undefined : images[0]))?.motion;
   const motionPreloads = useRef(new Map<string, () => void>());
@@ -110,15 +109,15 @@ export function ViewerSlideshow(props: SlideshowProps) {
 
   useLayoutEffect(() => {
     setDue(undefined);
-    if (!running || !ready || video || motion) return;
+    if (!running || !ready || motion) return;
     const timer = window.setTimeout(() => setDue(imageId), SLIDE_INTERVAL_MS);
     return () => window.clearTimeout(timer);
-  }, [imageId, running, ready, video, motion]);
+  }, [imageId, running, ready, motion]);
 
   useLayoutEffect(() => {
     if (!running || !ready) return;
     const ended = mediaState === "ended" || mediaState === "failed";
-    if (video || motion ? !ended : due !== imageId) return;
+    if (motion ? !ended : due !== imageId) return;
     let cancelled = false;
     let timer = 0;
     const advance = async () => {
@@ -142,10 +141,10 @@ export function ViewerSlideshow(props: SlideshowProps) {
     };
     // Leave the final motion frame on screen before starting the dissolve.
     // Pausing, opening a menu or leaving the slide cancels this hold as well.
-    const delay = (video || motion) && mediaState === "failed" ? 1500 : video ? 500 : motion ? LIVE_PHOTO_END_HOLD_MS : 0;
+    const delay = motion && mediaState === "failed" ? 1500 : motion ? LIVE_PHOTO_END_HOLD_MS : 0;
     timer = window.setTimeout(() => void advance(), delay);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [imageId, running, ready, due, video, motion, mediaState, setPaused]);
+  }, [imageId, running, ready, due, motion, mediaState, setPaused]);
 
   return null;
 }

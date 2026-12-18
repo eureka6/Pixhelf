@@ -1,42 +1,17 @@
-import { useCallback, useRef, useState } from "react";
-import { uploadImage } from "../api/upload";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { uploadMedia } from "../api/upload";
 import { authentication } from "../auth";
 import { MANAGEMENT_CHANGED } from "../management";
-import { isUploadImage, readUploadDrop, type UploadFile, type UploadSelection } from "../uploadFiles";
-
-type UploadItem = UploadFile & {
-  status: "waiting" | "uploading" | "done" | "error";
-  progress: number;
-  savedName?: string;
-  error?: string;
-};
+import { addFiles, readUploadDrop, type UploadItem } from "../uploadFiles";
 
 function emptyQueue(destination = "") {
   return { items: [] as UploadItem[], destination, error: "", reading: false, pending: false, started: false };
 }
 
-function fileKey({ file, folder }: UploadFile): string {
-  return JSON.stringify([folder, file.name, file.size, file.lastModified]);
-}
-
-function addFiles(items: UploadItem[], { files, error }: UploadSelection) {
-  if (error) return { items, error };
-  if (files.some(({ file }) => !isUploadImage(file.name) || !file.size || file.size > 50 * 1024 * 1024)) {
-    return { items, error: "请选择有效的 JPG、PNG、WebP、GIF 或 HEIC 图片，每张不超过 50 MB。" };
-  }
-  const known = new Set(items.map(fileKey));
-  const next = items.slice();
-  for (const source of files) {
-    const key = fileKey(source);
-    if (known.has(key)) continue;
-    known.add(key);
-    next.push({ ...source, status: "waiting", progress: 0 });
-  }
-  return { items: next, error: "" };
-}
-
 export function useUploadQueue() {
   const [queue, setQueue] = useState(emptyQueue);
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
   const phase = useRef<"reading" | "uploading" | null>(null);
   const generation = useRef(0);
   const reset = useCallback((destination: string) => {
@@ -85,13 +60,15 @@ export function useUploadQueue() {
       for (const [index, item] of queue.items.entries()) {
         if (item.status === "done") continue;
         update(index, { status: "uploading", progress: 0, error: undefined });
+        const controller = active.current = new AbortController();
         try {
-          const path = await uploadImage(item.file, queue.destination, progress => update(index, { progress }), item.folder);
+          const path = await uploadMedia(item.file, queue.destination, progress => update(index, { progress }), item.folder, controller.signal);
           update(index, { status: "done", progress: 100, savedName: path.split("/").pop() });
           uploaded++;
         } catch (reason) {
           update(index, { status: "error", error: reason instanceof Error ? reason.message : "上传失败，请重试" });
-        }
+        } finally { active.current = null; }
+        if (controller.signal.aborted && !controller.signal.reason?.skip) break;
       }
     } finally {
       phase.current = null;
@@ -104,7 +81,8 @@ export function useUploadQueue() {
     total: queue.items.length, done, failed, pending: queue.pending,
     current: queue.items.find(item => item.status === "uploading")?.progress ?? 0,
   } : null;
-  return { ...queue, done, failed, progress, reset, addDrop, choose, setDestination, remove, start };
+  const skipCurrent = () => active.current?.abort({ skip: true });
+  return { ...queue, skipCurrent, done, failed, progress, reset, addDrop, choose, setDestination, remove, start };
 }
 
 export type UploadQueue = ReturnType<typeof useUploadQueue>;

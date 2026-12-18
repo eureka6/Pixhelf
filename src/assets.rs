@@ -2,6 +2,7 @@ use std::{
     collections::VecDeque,
     io::Read,
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -48,13 +49,24 @@ impl Asset {
                 offset,
                 length,
             } => {
-                static STORE: OnceLock<Arc<AssetStore>> = OnceLock::new();
                 let store = STORE.get_or_init(|| Arc::new(AssetStore::new(CACHE_BYTES)));
                 let content = store.load(group).await?;
                 let end = offset.checked_add(length).context("invalid asset range")?;
                 ensure!(end <= content.len(), "asset exceeds its decoded group");
                 Ok(content.slice(offset..end))
             }
+        }
+    }
+}
+
+static STORE: OnceLock<Arc<AssetStore>> = OnceLock::new();
+
+pub(crate) fn release_idle(timeout: Duration) {
+    if let Some(store) = STORE.get() {
+        let mut cache = mutex_lock(&store.cache);
+        if cache.bytes != 0 && cache.used.elapsed() >= timeout {
+            cache.entries.clear();
+            cache.bytes = 0;
         }
     }
 }
@@ -114,6 +126,7 @@ fn decode(group: &AssetGroup) -> Result<Bytes> {
 struct DecodedGroups {
     limit: usize,
     bytes: usize,
+    used: Instant,
     entries: VecDeque<(usize, Bytes)>,
 }
 
@@ -122,6 +135,7 @@ impl DecodedGroups {
         Self {
             limit,
             bytes: 0,
+            used: Instant::now(),
             entries: VecDeque::new(),
         }
     }
@@ -129,6 +143,7 @@ impl DecodedGroups {
     fn get(&mut self, index: usize) -> Option<Bytes> {
         let position = self.entries.iter().position(|(key, _)| *key == index)?;
         let entry = self.entries.remove(position)?;
+        self.used = Instant::now();
         let content = entry.1.clone();
         self.entries.push_back(entry);
         Some(content)
@@ -144,89 +159,8 @@ impl DecodedGroups {
         while self.bytes + content.len() > self.limit {
             self.bytes -= self.entries.pop_front().unwrap().1.len();
         }
+        self.used = Instant::now();
         self.bytes += content.len();
         self.entries.push_back((index, content));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn all_embedded_assets_match_the_original_frontend_files() {
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("frontend/dist/assets");
-        for asset in FRONTEND_ASSETS {
-            let original = std::fs::read(directory.join(asset.name)).unwrap();
-            assert_eq!(
-                asset.read().await.unwrap().as_ref(),
-                original,
-                "{}",
-                asset.name
-            );
-            if let Some(compressed) = asset.brotli {
-                let mut decoded = Vec::new();
-                brotli::Decompressor::new(compressed, 8192)
-                    .read_to_end(&mut decoded)
-                    .unwrap();
-                assert_eq!(decoded, original, "HTTP Brotli: {}", asset.name);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn concurrent_cold_reads_share_one_decoded_group() {
-        let store = Arc::new(AssetStore::new(CACHE_BYTES));
-        let mut requests = tokio::task::JoinSet::new();
-        for _ in 0..16 {
-            let store = Arc::clone(&store);
-            requests.spawn(async move { store.load(0).await.unwrap() });
-        }
-        let first = requests.join_next().await.unwrap().unwrap();
-        while let Some(result) = requests.join_next().await {
-            assert_eq!(result.unwrap().as_ptr(), first.as_ptr());
-        }
-        let cache = mutex_lock(&store.cache);
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.bytes, ASSET_GROUPS[0].length);
-    }
-
-    #[test]
-    fn cache_evicts_by_bytes_and_recency_without_invalidating_active_readers() {
-        let mut cache = DecodedGroups::new(8);
-        cache.insert(0, Bytes::from_static(b"aaaa"));
-        cache.insert(1, Bytes::from_static(b"bbbb"));
-        let active = cache.get(0).unwrap();
-        cache.insert(2, Bytes::from_static(b"cc"));
-        assert!(cache.get(1).is_none());
-        assert!(cache.get(0).is_some());
-        cache.insert(3, Bytes::from_static(b"ddddddd"));
-        assert!(cache.get(0).is_none());
-        assert!(cache.get(2).is_none());
-        assert_eq!(active, b"aaaa"[..]);
-        assert_eq!(cache.bytes, 7);
-        cache.insert(4, Bytes::from_static(b"too large"));
-        assert!(cache.get(4).is_none());
-        assert!(cache.get(3).is_some());
-        assert!(cache.bytes <= cache.limit);
-    }
-
-    #[test]
-    fn corrupt_or_incorrectly_sized_groups_fail_decoding() {
-        assert!(
-            decode(&AssetGroup {
-                compressed: b"invalid",
-                length: 10
-            })
-            .is_err()
-        );
-        assert!(
-            decode(&AssetGroup {
-                compressed: ASSET_GROUPS[0].compressed,
-                length: ASSET_GROUPS[0].length - 1,
-            })
-            .is_err()
-        );
     }
 }

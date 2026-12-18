@@ -32,12 +32,14 @@ for heic-rs 0.1.1's missing VUI handling. The original ICC profile is retained.
 
 Linux x86_64/aarch64 releases use static musl. Execution requires Linux memfd
 support and a mounted `/proc`, as provided by ordinary Linux hosts and Docker.
-Media code is decompressed once on first use and held in sealed anonymous files;
-it is never fetched at runtime or written to an executable disk cache. OpenList
-and the optional Chinese-CLIP model/vocabulary remain external.
+Media code is decompressed on demand into sealed anonymous files. The process
+closes idle files once active commands have finished. It never fetches media
+code at runtime or writes it to an executable disk cache. The Docker image
+includes the SigLIP 2 Base checkpoint and tokenizer in separate model layers.
 
-`pack-release.sh` compresses the whole release with UPX/LZMA after the media and
+`pack-release.sh` compresses the standalone download with UPX/LZMA after the media and
 frontend assets are already Brotli-compressed. It keeps the unpacked Cargo output,
 tests the packed artifact, and enforces a 25 MiB distribution size budget. UPX is
 downloaded only during packaging; its small decompressor is part of the delivered
-file. Full application checks run against the compressed file in the release job.
+file. The GitHub release workflow checks the embedded tools in both the packed
+download and the original static executable used for Docker.

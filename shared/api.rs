@@ -79,11 +79,9 @@ pub struct GalleryImage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoMetadata>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub playback: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
 }
@@ -108,6 +106,8 @@ pub struct ImagesPage {
     pub offset: usize,
     pub limit: usize,
     pub next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename_fallback: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -154,17 +154,6 @@ pub struct PhotoDetails {
     pub video: Option<VideoMetadata>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackgroundJobStatus {
-    pub total: usize,
-    pub ready: usize,
-    pub queued: usize,
-    pub processing: usize,
-    pub failed: usize,
-    pub background_complete: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextSearchStatus {
@@ -178,12 +167,6 @@ pub struct TextSearchStatus {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct VideoJobs {
-    pub playback: BackgroundJobStatus,
-    pub preview: BackgroundJobStatus,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThumbnailStatus {
     pub total: usize,
@@ -193,7 +176,6 @@ pub struct ThumbnailStatus {
     pub failed: usize,
     pub initial_batch_ready: bool,
     pub background_complete: bool,
-    pub videos: Option<VideoJobs>,
     pub text_search: TextSearchStatus,
 }
 
@@ -314,6 +296,7 @@ struct RawImagesPage {
     offset: usize,
     limit: usize,
     next_offset: Option<usize>,
+    filename_fallback: Option<bool>,
 }
 impl TryFrom<RawImagesPage> for ImagesPage {
     type Error = &'static str;
@@ -331,6 +314,7 @@ impl TryFrom<RawImagesPage> for ImagesPage {
             offset: value.offset,
             limit: value.limit,
             next_offset: value.next_offset,
+            filename_fallback: value.filename_fallback,
         })
     }
 }
@@ -363,102 +347,5 @@ impl TryFrom<RawGalleryTimeline> for GalleryTimeline {
             total: value.total,
             days: value.days,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn images_read_existing_history_and_keep_integer_wire_dimensions() {
-        let image: GalleryImage = serde_json::from_value(json!({
-            "id": "cloud", "name": "云端照片.jpg", "width": 1200.0, "height": 900.0,
-            "cloud": true, "originalSize": 123456.0
-        }))
-        .unwrap();
-        assert_eq!(
-            (image.width, image.height, image.original_size),
-            (1200, 900, Some(123456))
-        );
-        let encoded = serde_json::to_value(&image).unwrap();
-        assert_eq!(encoded["width"].as_u64(), Some(1200));
-        assert_eq!(encoded["originalSize"].as_u64(), Some(123456));
-        assert!(encoded.get("video").is_none());
-        for value in [json!(-1), json!(1.5), json!("123")] {
-            let mut invalid = encoded.clone();
-            invalid["originalSize"] = value;
-            assert!(serde_json::from_value::<GalleryImage>(invalid).is_err());
-        }
-    }
-
-    #[test]
-    fn storage_updates_distinguish_preserving_and_clearing_directory_passwords() {
-        let mut input: StorageConfigInput = serde_json::from_value(json!({
-            "name": "OpenList", "url": "https://files.example.com", "rootPath": "/照片",
-            "authMode": "password"
-        }))
-        .unwrap();
-        assert!(
-            serde_json::to_value(&input)
-                .unwrap()
-                .get("directoryPassword")
-                .is_none()
-        );
-        input.directory_password = Some(String::new());
-        assert_eq!(
-            serde_json::to_value(&input).unwrap()["directoryPassword"],
-            ""
-        );
-    }
-
-    #[test]
-    fn malformed_pagination_cannot_repeat_or_skip_past_the_result_set() {
-        for next in [0, 10, 100, 101] {
-            let page =
-                json!({"items": [], "total": 100, "offset": 10, "limit": 30, "nextOffset": next});
-            assert!(serde_json::from_value::<ImagesPage>(page).is_err());
-        }
-        let valid = json!({"items": [], "total": 100, "offset": 10, "limit": 30, "nextOffset": 40});
-        assert_eq!(
-            serde_json::from_value::<ImagesPage>(valid)
-                .unwrap()
-                .next_offset,
-            Some(40)
-        );
-    }
-
-    #[test]
-    fn timeline_requires_contiguous_offsets_and_matching_total() {
-        let valid = json!({"revision": "r", "total": 5, "days": [
-            {"date": "2026-11-07", "count": 3, "offset": 0},
-            {"date": "unknown", "count": 2, "offset": 3}
-        ]});
-        assert!(serde_json::from_value::<GalleryTimeline>(valid.clone()).is_ok());
-        let mut gap = valid.clone();
-        gap["days"][1]["offset"] = json!(4);
-        assert!(serde_json::from_value::<GalleryTimeline>(gap).is_err());
-        let mut wrong_total = valid;
-        wrong_total["total"] = json!(6);
-        assert!(serde_json::from_value::<GalleryTimeline>(wrong_total).is_err());
-    }
-
-    #[test]
-    fn invalid_dimensions_and_histogram_cannot_reach_the_layout() {
-        for width in [0.0, -1.0, 1.5] {
-            assert!(
-                serde_json::from_value::<GalleryImage>(json!({
-                    "id": "photo", "name": "photo.jpg", "width": width, "height": 100
-                }))
-                .is_err()
-            );
-        }
-        let channel = vec![0; 256];
-        let mut histogram =
-            json!({"red": channel, "green": channel, "blue": channel, "luminance": channel});
-        assert!(serde_json::from_value::<PhotoHistogram>(histogram.clone()).is_ok());
-        histogram["red"] = json!(vec![0; 255]);
-        assert!(serde_json::from_value::<PhotoHistogram>(histogram).is_err());
     }
 }

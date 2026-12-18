@@ -1,6 +1,9 @@
+import { useState } from "react";
+import { authentication } from "./auth";
+import { managementRequest, useManagement } from "./management";
 import type { UploadQueue } from "./app/useUploadQueue";
 import { formatCount } from "./format";
-import { Check, ChevronRight, Folder, ImageIcon, PictureInPicture, Play, Search, Upload } from "./icons";
+import { Check, ChevronRight, Folder, ImageIcon, Search, Upload } from "./icons";
 import type { BackgroundJobStatus, ThumbnailStatus } from "./types";
 
 type Task = {
@@ -19,6 +22,16 @@ export function BackgroundTasks({ status, upload, management, onViewUpload }: {
   management: { completed: number; total: number } | null;
   onViewUpload: () => void;
 }) {
+  const { notify } = useManagement();
+  const [retrying, setRetrying] = useState(false);
+  const retryIndex = async () => {
+    setRetrying(true);
+    try {
+      const result = await managementRequest("/retry-index", {}) as { queued: number };
+      notify(`已重新排队 ${result.queued} 项文字索引`);
+    } catch (error) { notify(error instanceof Error ? error.message : "重试失败", true); }
+    finally { setRetrying(false); }
+  };
   const tasks: Task[] = [];
   const add = (label: string, Icon: Task["Icon"], job: BackgroundJobStatus | undefined) => {
     if (job && job.total && (!job.backgroundComplete || job.failed)) {
@@ -26,11 +39,9 @@ export function BackgroundTasks({ status, upload, management, onViewUpload }: {
         value: job.ready + job.failed, running: !job.backgroundComplete });
     }
   };
-  if (upload) tasks.push({ label: "上传图片", Icon: Upload, ready: upload.done, failed: upload.failed, total: upload.total,
+  if (upload) tasks.push({ label: "上传文件", Icon: Upload, ready: upload.done, failed: upload.failed, total: upload.total,
     value: upload.done + upload.failed + upload.current / 100, running: upload.pending });
   add("缩略图", ImageIcon, status ?? undefined);
-  add("视频播放", Play, status?.videos?.playback);
-  add("视频预览", PictureInPicture, status?.videos?.preview);
   if (status?.textSearch.enabled) add("文字搜图索引", Search, status.textSearch);
   if (management?.total) tasks.push({ label: "图库操作", Icon: Folder, ready: management.completed, total: management.total,
     failed: 0, value: management.completed, running: true });
@@ -58,6 +69,8 @@ export function BackgroundTasks({ status, upload, management, onViewUpload }: {
           <progress aria-label={`${label}进度`} max={total} value={value} />
           <div className="background-task-count">
             <span>{formatCount(ready)} / {formatCount(total)}</span>
+            {Icon === Search && failures && !running && !authentication.guest &&
+              <button type="button" className="background-tasks-upload" disabled={retrying} onClick={retryIndex}>重试失败项</button>}
             {running && failures && <span className="background-task-failure">{failures}</span>}
           </div>
         </li>;

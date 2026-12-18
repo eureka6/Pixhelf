@@ -132,6 +132,9 @@ function mediaReader(source: string, filename: string, signal: AbortSignal, reta
       const response = await this.fetch("GET", `bytes=${start}-${openEnded ? "" : end - 1n}`);
       try {
         this.checkCurrent(generation);
+        if (response.status === 200 && (start !== 0n || end !== this.length)) {
+          throw new Error("存储端不支持视频分段读取，无法定位播放进度。");
+        }
         const valid = response.status === 206
           ? response.headers.get("content-range") === `bytes ${start}-${end - 1n}/${this.length}`
           : response.status === 200 && start === 0n && end === this.length;

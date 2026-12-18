@@ -1,3 +1,5 @@
+import type { JustifiedItem } from "./justified";
+
 export type ViewerAnchor = {
   cardRatio: number;
   viewportRatio: number;
@@ -42,7 +44,7 @@ function galleryViewportBounds(scrollRoot?: HTMLElement) {
 }
 
 function anchorAtPoint(
-  rect: DOMRect,
+  rect: Pick<DOMRect, "top" | "height">,
   viewport: ReturnType<typeof visualViewportBounds>,
   anchorY: number,
   scrollRoot?: HTMLElement,
@@ -74,7 +76,9 @@ export function captureViewerAnchor(card: HTMLElement, pointerY?: number, scroll
   return anchorAtPoint(rect, viewport, anchorY, scrollRoot);
 }
 
-export function captureGalleryViewportAnchor(gallery: HTMLElement, includeTop = false): GalleryViewportAnchor | null {
+export function captureGalleryViewportAnchor(
+  gallery: HTMLElement, includeTop = false, items?: readonly JustifiedItem<{ id: string }>[],
+): GalleryViewportAnchor | null {
   if (!includeTop && window.scrollY <= 1) return null;
   const viewport = galleryViewportBounds();
   const { safeTop, safeBottom } = viewport;
@@ -82,22 +86,29 @@ export function captureGalleryViewportAnchor(gallery: HTMLElement, includeTop = 
   const viewportCenterX = (window.visualViewport?.offsetLeft ?? 0)
     + (window.visualViewport?.width ?? window.innerWidth) / 2;
   const focusedCard = document.activeElement instanceof HTMLElement
-    ? document.activeElement.closest<HTMLElement>(".image-card")
-    : null;
+    ? document.activeElement.closest<HTMLElement>(".image-card") : null;
+  const focusedId = focusedCard && gallery.contains(focusedCard) ? focusedCard.dataset.imageId : undefined;
   let selected: {
-    card: HTMLElement;
-    rect: DOMRect;
+    imageId: string;
+    top: number;
+    height: number;
     verticalDistance: number;
     horizontalDistance: number;
   } | undefined;
 
-  for (const card of gallery.querySelectorAll<HTMLElement>(".image-card")) {
-    const rect = card.getBoundingClientRect();
-    if (rect.bottom <= safeTop || rect.top >= safeBottom) continue;
-    const verticalDistance = Math.max(rect.top - referenceY, referenceY - rect.bottom, 0);
-    const horizontalDistance = Math.abs(rect.left + rect.width / 2 - viewportCenterX);
-    const candidate = { card, rect, verticalDistance, horizontalDistance };
-    if (card === focusedCard) {
+  // During scrolling the virtual window already knows every card's geometry.
+  // Only read the gallery origin. Other callers can still use the committed DOM.
+  const origin = items ? gallery.getBoundingClientRect() : null;
+  for (const card of items ?? gallery.querySelectorAll<HTMLElement>(".image-card")) {
+    const rect = card instanceof HTMLElement ? card.getBoundingClientRect() : card.style;
+    const top = rect.top + (origin?.top ?? 0);
+    if (top + rect.height <= safeTop || top >= safeBottom) continue;
+    const imageId = card instanceof HTMLElement ? card.dataset.imageId : card.image.id;
+    if (!imageId) continue;
+    const verticalDistance = Math.max(top - referenceY, referenceY - top - rect.height, 0);
+    const horizontalDistance = Math.abs((origin?.left ?? 0) + rect.left + rect.width / 2 - viewportCenterX);
+    const candidate = { imageId, top, height: rect.height, verticalDistance, horizontalDistance };
+    if (imageId === focusedId) {
       selected = candidate;
       break;
     }
@@ -110,14 +121,14 @@ export function captureGalleryViewportAnchor(gallery: HTMLElement, includeTop = 
   }
   if (!selected) return null;
 
-  const visibleTop = Math.max(safeTop, selected.rect.top);
-  const visibleBottom = Math.min(safeBottom, selected.rect.bottom);
-  const anchorY = selected.card === focusedCard
+  const visibleTop = Math.max(safeTop, selected.top);
+  const visibleBottom = Math.min(safeBottom, selected.top + selected.height);
+  const anchorY = selected.imageId === focusedId
     ? (visibleTop + visibleBottom) / 2
     : clamp(referenceY, visibleTop, visibleBottom);
   return {
-    imageId: selected.card.dataset.imageId ?? "",
-    ...anchorAtPoint(selected.rect, viewport, anchorY),
+    imageId: selected.imageId,
+    ...anchorAtPoint(selected, viewport, anchorY),
   };
 }
 

@@ -5,12 +5,12 @@ FROM scratch AS model-base
 # Keep these pinned artifacts in sync with src/text_search/download.rs and the
 # release workflow. Registry compression and content-addressing make these
 # layers reusable until the model revision changes.
-ADD --checksum=sha256:29cc0b2bcf6ff777f2e15742be92b110e4acbdb2068356e862c4637a4b15fe4f \
-    https://huggingface.co/OFA-Sys/chinese-clip-vit-base-patch16/resolve/f4a64596bbcf9a2a94591b74b9dc39b2e4e77e3e/model.safetensors \
-    /opt/pixhelf/models/chinese-clip-vit-base-patch16-f4a64596/model.safetensors
-ADD --checksum=sha256:45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c \
-    https://huggingface.co/OFA-Sys/chinese-clip-vit-base-patch16/resolve/f4a64596bbcf9a2a94591b74b9dc39b2e4e77e3e/vocab.txt \
-    /opt/pixhelf/models/chinese-clip-vit-base-patch16-f4a64596/vocab.txt
+ADD --checksum=sha256:612923381c76ec5a9bed335d1c48827e3f2e506ac31b044b63b2031fadee6a0b \
+    https://huggingface.co/google/siglip2-base-patch16-224/resolve/75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2/model.safetensors \
+    /opt/pixhelf/models/siglip2-base-patch16-224/model.safetensors
+ADD --checksum=sha256:cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322 \
+    https://huggingface.co/google/siglip2-base-patch16-224/resolve/75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2/tokenizer.json \
+    /opt/pixhelf/models/siglip2-base-patch16-224/tokenizer.json
 
 FROM model-base
 
@@ -25,7 +25,7 @@ LABEL org.opencontainers.image.title="Pixhelf" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.source="${SOURCE_URL}"
 
-ENV PIXHELF_TEXT_SEARCH_MODEL=/opt/pixhelf/models/chinese-clip-vit-base-patch16-f4a64596
+ENV PIXHELF_TEXT_SEARCH_MODEL=/opt/pixhelf/models/siglip2-base-patch16-224
 COPY --chmod=0755 dist/pixhelf-${TARGETARCH}-linux /pixhelf
 
 WORKDIR /data

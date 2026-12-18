@@ -1,11 +1,11 @@
 # 迁移到 Windows / WSL Debian 开发
 
-源码包包含当前工作区的 Rust 后端、React 前端、服务端首屏布局、Cargo 与 npm 锁文件、构建工具、媒体样本及文档，未提交和未跟踪的源码也会打包。照片、账号、OpenList 连接密钥、缓存、模型、旧压缩包和编译结果不在源码包中，当前机器上的这些文件不会被删除。
+源码包包含当前工作区的 Rust 后端、React 前端、服务端首屏布局、Cargo 与 npm 锁文件、构建工具及文档，未提交和未跟踪的源码也会打包。照片、账号、OpenList 连接密钥、缓存、模型、旧压缩包和编译结果不在源码包中，当前机器上的这些文件不会被删除。
 
 ## 1. 在旧机器生成迁移包
 
 ```bash
-cargo xtask source --include-local-tests
+cargo xtask source
 git bundle create dist/pixhelf-history.bundle --all
 ```
 
@@ -13,11 +13,11 @@ git bundle create dist/pixhelf-history.bundle --all
 
 本次另提供 `pixhelf-wsl-migration.zip`，将下面三个文件与 `START-HERE.md` 合成一个迁移包。在 Windows 解压到 `C:\Transfer` 后继续下面的步骤即可。
 
-- `dist/pixhelf-source.tar.gz`：当前源码及本地浏览器 回归测试。
+- `dist/pixhelf-source.tar.gz`：当前源码和构建配置。
 - `dist/pixhelf-source.tar.gz.sha256`：压缩包校验值。
 - `dist/pixhelf-history.bundle`：可选的已提交 Git 历史，包含分支与标签，不包含本机 Git 配置和登录凭据。
 
-`cargo xtask source` 不触发前端或媒体编译，也不会下载依赖；首次运行 xtask 本身需要 Cargo 依赖。省略 `--include-local-tests` 时仅打包常规源码。可用 `--output /path/pixhelf-source.tar.gz` 指定位置。
+`cargo xtask source` 不触发前端或媒体编译，也不会下载依赖；首次运行 xtask 本身需要 Cargo 依赖。可用 `--output /path/pixhelf-source.tar.gz` 指定位置。
 
 只迁移开发源码即可重新构建。需要继续使用真实图库时，另行复制 `pic/` 或自己的照片目录；账号、分享设置、云存储连接与预览位于所配置的数据目录，当前工作区使用 `.pixhelf-data/`。数据目录包含凭据，应单独保管，且不能用源码包替代备份。新机器上的本地路径需要重新配置。
 
@@ -116,38 +116,14 @@ source "$HOME/.cargo/env"
 
 先安装 `.node-version` 指定的 Node.js / npm；React 前端构建依赖 Node.js。Python 用于原生媒体组件编译。首次构建会下载并编译媒体组件、获取浏览器媒体库，需要联网和一定时间；旧机器上的 `target/`、`.build-tools/` 不需要搬运。
 
-## 5. 启动与验证
+## 5. 构建并验收 Release
 
 ```bash
-cargo xtask dev
+cargo build --release --locked
+mkdir -p .pixhelf-preview/gallery
+./target/release/pixhelf --listen 127.0.0.1:3002 --gallery-dir .pixhelf-preview/gallery --cache-dir .pixhelf-preview/cache
 ```
 
-在 Windows 浏览器打开 `http://localhost:5173`，首次使用创建管理员。默认使用隔离的 `target/dev/gallery` 和 `target/dev/cache`，不会自动连接旧机器的 OpenList，也默认关闭文本搜索模型下载。
+在 Windows 浏览器打开 [Pixhelf](http://localhost:3002/)，首次使用时创建管理员。按[开发指南](DEVELOPMENT.md)操作。首次启动默认会下载文字搜图模型，可用 `--text-search-model false` 关闭。
 
-媒体构建占用过高时可限制并发：
-
-```bash
-PIXHELF_MEDIA_JOBS=4 CARGO_BUILD_JOBS=4 cargo xtask dev
-```
-
-仅检查后端接口和构建工具时：
-
-```bash
-cargo test --manifest-path xtask/Cargo.toml --target-dir target/xtask --locked
-cargo test --locked --features external-frontend
-```
-
-后端仍需要准备原生媒体组件，但 external-frontend 测试使用最小网页夹具，无需编译整个前端。
-
-带走本地浏览器检查包时，还需安装 Playwright 浏览器。在 WSL 安装与根 `.node-version` 匹配的 Node.js LTS 后：
-
-```bash
-npm --prefix frontend/.local-tests/react/tests ci
-node frontend/.local-tests/react/tests/node_modules/playwright-core/cli.js install --with-deps chromium
-node frontend/.local-tests/react/scripts/test-local.mjs quick
-node frontend/.local-tests/react/scripts/test-local.mjs first-paint
-```
-
-Playwright 安装系统浏览器依赖时可能请求 sudo；如 sudo 未继承代理，按同一代理地址设置 APT 环境后单独安装浏览器依赖。检查包随前端迁移更新，默认源码包不包含浏览器测试依赖。
-
-之后的修改和构建流程见[开发指南](DEVELOPMENT.md)；生成运行包使用 `cargo xtask package`，生成源码迁移包使用 `cargo xtask source`。
+如需降低构建时的 CPU 占用，将第一条命令改为 `PIXHELF_MEDIA_JOBS=4 CARGO_BUILD_JOBS=4 cargo build --release --locked`。

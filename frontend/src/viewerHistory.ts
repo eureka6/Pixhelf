@@ -10,6 +10,8 @@ export type SimilarImagePageState = {
   total: number;
   nextOffset: number | null;
   frame?: VideoFrame;
+  // Older history entries paginate the original composition-based ranking.
+  mode?: "recommend";
 };
 
 // Each viewer level navigates exactly one waterfall. Its parent is the screen
@@ -20,6 +22,8 @@ export type ViewerBranch = SimilarImagePageState & {
   parent: ViewerHistoryEntry;
 };
 
+export type VideoPanel = "episodes" | "rate" | "time";
+
 export type ViewerHistoryEntry = {
   version: 3;
   image: GalleryImage;
@@ -29,6 +33,8 @@ export type ViewerHistoryEntry = {
   similarPage: SimilarImagePageState | null;
   returnAnchor: GalleryViewportAnchor | null;
   detached?: boolean;
+  videoPlayerOpen?: boolean;
+  videoPanel?: VideoPanel;
 };
 
 type StoredFrame = Omit<VideoFrame, "file">;
@@ -51,6 +57,7 @@ function storeEntry(entry: ViewerHistoryEntry): StoredEntry {
 function restoreEntry(entry: StoredEntry): ViewerHistoryEntry {
   const frame = (value?: StoredFrame) => value ? videoFrameFromBytes(value.bytes, value.time) : undefined;
   return { ...entry,
+    videoPanel: entry.videoPlayerOpen ? entry.videoPanel : undefined,
     similarPage: entry.similarPage ? { ...entry.similarPage, frame: frame(entry.similarPage.frame) } : null,
     branch: entry.branch ? { ...entry.branch, frame: frame(entry.branch.frame), parent: restoreEntry(entry.branch.parent) } : null };
 }
@@ -64,6 +71,7 @@ function isImage(value: unknown): value is GalleryImage {
 
 function isPage(page: StoredPage): boolean {
   return Array.isArray(page.images) && page.images.every(isImage)
+    && (page.mode === undefined || page.mode === "recommend")
     && (page.source === null || isImage(page.source)) && Number.isFinite(page.total)
     && (!page.frame || (page.frame.bytes instanceof Uint8Array && Number.isFinite(page.frame.time)))
     && (page.nextOffset === null || (Number.isSafeInteger(page.nextOffset) && page.nextOffset >= 0));
@@ -74,6 +82,10 @@ function isEntry(value: unknown, remaining = 64): value is StoredEntry {
   const entry = value as StoredEntry;
   if (entry.version !== 3 || !isImage(entry.image) || !Number.isSafeInteger(entry.depth) || entry.depth < 1
     || typeof entry.session !== "string" || (entry.similarPage && !isPage(entry.similarPage))) return false;
+  if (entry.videoPlayerOpen !== undefined && (typeof entry.videoPlayerOpen !== "boolean"
+    || (entry.videoPlayerOpen && !entry.image.video))) return false;
+  if (entry.videoPanel !== undefined && entry.videoPanel !== "episodes"
+    && entry.videoPanel !== "rate" && entry.videoPanel !== "time") return false;
   const anchor = entry.returnAnchor;
   if (anchor && (typeof anchor.imageId !== "string" || !Number.isFinite(anchor.cardRatio)
     || !Number.isFinite(anchor.viewportRatio) || !Number.isFinite(anchor.fallbackScrollY))) return false;
